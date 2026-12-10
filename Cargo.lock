@@ -1960,6 +1960,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero-authz"
+version = "0.1.0"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
 name = "zero-command"
 version = "0.1.0"
 dependencies = [
