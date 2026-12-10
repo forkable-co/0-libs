@@ -13,9 +13,9 @@ the command layer — that every app builds on, so a security fix lands once and
 |-------|----------|------------|--------|
 | [`zero-tenant`](crates/zero-tenant) | `zero_tenant` | Postgres RLS tenant scoping (`begin_tenant`, `app.tenant_id`) | ✅ extracted from plan0 |
 | [`zero-auth`](crates/zero-auth) | `zero_auth` | argon2 passwords, API-token hashing, session + bearer identity | ✅ extracted from plan0 |
+| [`zero-command`](crates/zero-command) | `zero_command` | command registry — the audit/undo/agent-control spine | ✅ the moat |
 | `zero-authz` | `zero_authz` | the ReBAC check layer | ⏳ next |
 | `zero-http` | `zero_http` | Axum scaffolding, error → status, OpenAPI, migrations | ⏳ next |
-| `zero-command` | `zero_command` | command registry + MCP/CLI automation surface | ⏳ the moat |
 
 Crate names use `zero-` because a Rust crate name can't start with a digit; the repo and the brand are `0`.
 

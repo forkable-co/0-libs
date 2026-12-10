@@ -1,0 +1,28 @@
+[package]
+name = "zero-command"
+description = "A command registry: every state change is a named, documented, auditable command — drivable from the UI, a CLI, or an MCP/agent surface. For the forkable-co 0 suite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "zero_command"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# An MCP (Model Context Protocol) surface over the registry. No extra deps — just JSON handling.
+mcp = []
+
+[dependencies]
+async-trait = "0.1"
+serde = { workspace = true }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
