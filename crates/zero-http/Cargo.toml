@@ -1,0 +1,21 @@
+[package]
+name = "zero-http"
+description = "Shared HTTP scaffolding for the forkable-co 0 suite: a domain error type that maps to clean HTTP responses without leaking internals."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "zero_http"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = "0.8"
+sqlx = { workspace = true }
+anyhow = "1"
+serde_json = "1"
+tracing = "0.1"
