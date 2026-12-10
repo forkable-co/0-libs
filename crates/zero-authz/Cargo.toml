@@ -1,0 +1,17 @@
+[package]
+name = "zero-authz"
+description = "A small Zanzibar-style ReBAC engine whose policy is supplied by the app. The relationship walk, group resolution and tenant isolation are shared; object types, permissions and inheritance are the app's own `Policy`. For the forkable-co 0 suite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "zero_authz"
+
+[lints]
+workspace = true
+
+[dependencies]
+uuid = { workspace = true }
