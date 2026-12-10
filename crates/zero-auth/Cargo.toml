@@ -1,0 +1,29 @@
+[package]
+name = "zero-auth"
+description = "argon2 passwords, API-token hashing and session/bearer identity for the forkable-co 0 suite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "zero_auth"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Session + bearer identity helpers (require a tower-sessions store and a tokio runtime).
+session = ["dep:tower-sessions", "dep:tokio"]
+
+[dependencies]
+uuid = { workspace = true }
+serde = { workspace = true }
+argon2 = { workspace = true }
+password-hash = { workspace = true }
+rand_core = { workspace = true }
+sha2 = { workspace = true }
+tower-sessions = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }

@@ -1,0 +1,18 @@
+[package]
+name = "zero-tenant"
+description = "Postgres Row-Level-Security tenant scoping for the forkable-co 0 suite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "zero_tenant"
+
+[lints]
+workspace = true
+
+[dependencies]
+sqlx = { workspace = true }
+uuid = { workspace = true }
