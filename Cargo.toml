@@ -11,7 +11,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 uuid = { version = "1", features = ["v4", "serde"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid"] }
 serde = { version = "1", features = ["derive"] }
 argon2 = "0.5"
 password-hash = "0.5"
