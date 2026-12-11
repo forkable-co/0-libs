@@ -17,6 +17,8 @@ workspace = true
 default = []
 # Session + bearer identity helpers (require a tower-sessions store and a tokio runtime).
 session = ["dep:tower-sessions", "dep:tokio"]
+# Per-account login lockout store (Postgres, via sqlx).
+pg = ["dep:sqlx"]
 
 [dependencies]
 uuid = { workspace = true }
@@ -27,3 +29,4 @@ rand_core = { workspace = true }
 sha2 = { workspace = true }
 tower-sessions = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
