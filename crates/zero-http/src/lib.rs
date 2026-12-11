@@ -30,6 +30,8 @@ pub enum AppError {
     NotFound,
     /// 409 — conflicts with current state, with a short, safe message.
     Conflict(&'static str),
+    /// 429 — too many requests (e.g. a login lockout). `Some(secs)` sets a `Retry-After` header.
+    TooManyRequests(Option<u64>),
     /// A database error — logged, returned as a generic 500.
     Db(sqlx::Error),
     /// Any other internal failure — logged, returned as a generic 500.
@@ -59,6 +61,7 @@ impl std::fmt::Display for AppError {
             AppError::Forbidden => f.write_str("forbidden"),
             AppError::NotFound => f.write_str("not found"),
             AppError::Conflict(m) => write!(f, "conflict: {m}"),
+            AppError::TooManyRequests(_) => f.write_str("too many requests"),
             AppError::Db(_) => f.write_str("database error"),
             AppError::Internal(_) => f.write_str("internal error"),
         }
@@ -69,12 +72,20 @@ impl std::error::Error for AppError {}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        // Capture any Retry-After before `self` is consumed by the match below.
+        let retry_after = match &self {
+            AppError::TooManyRequests(secs) => *secs,
+            _ => None,
+        };
         let (status, msg) = match self {
             AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.to_string()),
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
             AppError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".to_string()),
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             AppError::Conflict(m) => (StatusCode::CONFLICT, m.to_string()),
+            AppError::TooManyRequests(_) => {
+                (StatusCode::TOO_MANY_REQUESTS, "too many requests".to_string())
+            }
             AppError::Db(e) => {
                 tracing::error!("database error: {e}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
@@ -84,7 +95,13 @@ impl IntoResponse for AppError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
             }
         };
-        (status, Json(json!({ "error": msg }))).into_response()
+        let mut resp = (status, Json(json!({ "error": msg }))).into_response();
+        if let Some(secs) = retry_after {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+            }
+        }
+        resp
     }
 }
 
@@ -104,6 +121,10 @@ mod tests {
         assert_eq!(status_of(AppError::Forbidden), StatusCode::FORBIDDEN);
         assert_eq!(status_of(AppError::NotFound), StatusCode::NOT_FOUND);
         assert_eq!(status_of(AppError::Conflict("x")), StatusCode::CONFLICT);
+        assert_eq!(
+            status_of(AppError::TooManyRequests(Some(5))),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         assert_eq!(
             status_of(AppError::Internal(anyhow::anyhow!("boom"))),
             StatusCode::INTERNAL_SERVER_ERROR
