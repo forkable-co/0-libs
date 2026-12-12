@@ -46,6 +46,9 @@ pub struct ObjectRef {
 
 impl ObjectRef {
     pub fn new(typ: impl Into<Cow<'static, str>>, id: Uuid) -> Self {
-        Self { typ: typ.into(), id }
+        Self {
+            typ: typ.into(),
+            id,
+        }
     }
 }

@@ -83,22 +83,30 @@ impl IntoResponse for AppError {
             AppError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".to_string()),
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             AppError::Conflict(m) => (StatusCode::CONFLICT, m.to_string()),
-            AppError::TooManyRequests(_) => {
-                (StatusCode::TOO_MANY_REQUESTS, "too many requests".to_string())
-            }
+            AppError::TooManyRequests(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many requests".to_string(),
+            ),
             AppError::Db(e) => {
                 tracing::error!("database error: {e}");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal error".to_string(),
+                )
             }
             AppError::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal error".to_string(),
+                )
             }
         };
         let mut resp = (status, Json(json!({ "error": msg }))).into_response();
         if let Some(secs) = retry_after {
             if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
-                resp.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, v);
             }
         }
         resp
@@ -116,7 +124,10 @@ mod tests {
 
     #[test]
     fn maps_to_expected_statuses() {
-        assert_eq!(status_of(AppError::BadRequest("x")), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            status_of(AppError::BadRequest("x")),
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(status_of(AppError::Unauthorized), StatusCode::UNAUTHORIZED);
         assert_eq!(status_of(AppError::Forbidden), StatusCode::FORBIDDEN);
         assert_eq!(status_of(AppError::NotFound), StatusCode::NOT_FOUND);

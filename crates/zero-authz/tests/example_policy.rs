@@ -30,13 +30,17 @@ impl Policy for ExamplePolicy {
             ("space", "view") if private => {
                 Rule::new(&["owner", "editor", "viewer"], &[("parent", "manage")])
             }
-            ("space", "edit") if private => Rule::new(&["owner", "editor"], &[("parent", "manage")]),
+            ("space", "edit") if private => {
+                Rule::new(&["owner", "editor"], &[("parent", "manage")])
+            }
             ("space", "view") => Rule::new(&["owner", "editor", "viewer"], &[("parent", "view")]),
             ("space", "edit") => Rule::new(&["owner", "editor"], &[("parent", "manage")]),
             ("space", "manage") => Rule::new(&["owner"], &[("parent", "manage")]),
 
             // Page — inherits from its parent space.
-            ("page", "view") if private => Rule::new(&["editor", "viewer"], &[("parent", "manage")]),
+            ("page", "view") if private => {
+                Rule::new(&["editor", "viewer"], &[("parent", "manage")])
+            }
             ("page", "edit") if private => Rule::new(&["editor"], &[("parent", "manage")]),
             ("page", "view") => Rule::new(&["editor", "viewer"], &[("parent", "view")]),
             ("page", "edit") => Rule::new(&["editor"], &[("parent", "edit")]),
@@ -84,7 +88,14 @@ fn fixture() -> (Uuid, E, [Uuid; 6], ObjectRef, ObjectRef, ObjectRef) {
         Tuple::userset(t, space.clone(), "viewer", group.clone(), "member"),
         Tuple::user(t, group, "member", erin),
     ]);
-    (t, Engine::new(store, ExamplePolicy), [alice, bob, carol, dave, erin, frank], org, space, page)
+    (
+        t,
+        Engine::new(store, ExamplePolicy),
+        [alice, bob, carol, dave, erin, frank],
+        org,
+        space,
+        page,
+    )
 }
 
 #[test]
@@ -177,15 +188,30 @@ fn private_page_hides_from_space_members_but_not_managers() {
     let e = Engine::new(store, ExamplePolicy);
 
     // Managers (org admin, space owner) still reach the private page.
-    assert!(e.check(t, alice, "view", &page), "org admin keeps governance view");
-    assert!(e.check(t, alice, "edit", &page), "org admin keeps governance edit");
+    assert!(
+        e.check(t, alice, "view", &page),
+        "org admin keeps governance view"
+    );
+    assert!(
+        e.check(t, alice, "edit", &page),
+        "org admin keeps governance edit"
+    );
     assert!(e.check(t, olga, "view", &page), "space owner keeps view");
     assert!(e.check(t, olga, "edit", &page), "space owner keeps edit");
 
     // General space members lose inherited access to a private page.
-    assert!(e.check(t, carol, "view", &space), "carol can still view the space");
-    assert!(!e.check(t, carol, "view", &page), "but not the private page");
-    assert!(!e.check(t, bob, "view", &page), "org member can't view private page");
+    assert!(
+        e.check(t, carol, "view", &space),
+        "carol can still view the space"
+    );
+    assert!(
+        !e.check(t, carol, "view", &page),
+        "but not the private page"
+    );
+    assert!(
+        !e.check(t, bob, "view", &page),
+        "org member can't view private page"
+    );
 
     // Direct grants on the page still work.
     assert!(e.check(t, dave, "view", &page), "direct editor views");
@@ -212,18 +238,30 @@ fn private_space_hides_from_org_members_but_not_admins() {
     let e = Engine::new(store, ExamplePolicy);
 
     // Org admin still reaches the private space and its pages.
-    assert!(e.check(t, alice, "view", &space), "admin keeps view of private space");
+    assert!(
+        e.check(t, alice, "view", &space),
+        "admin keeps view of private space"
+    );
     assert!(e.check(t, alice, "view", &page), "and of pages inside it");
 
     // A plain org member no longer inherits view of a private space.
     let org = oref("org", 1);
     assert!(e.check(t, bob, "view", &org), "bob can still view the org");
-    assert!(!e.check(t, bob, "view", &space), "but not the private space");
+    assert!(
+        !e.check(t, bob, "view", &space),
+        "but not the private space"
+    );
     assert!(!e.check(t, bob, "view", &page), "nor pages within it");
 
     // A direct space grant still works (scoped guest).
-    assert!(e.check(t, carol, "view", &space), "direct viewer reaches private space");
-    assert!(e.check(t, carol, "view", &page), "and inherits to its pages");
+    assert!(
+        e.check(t, carol, "view", &space),
+        "direct viewer reaches private space"
+    );
+    assert!(
+        e.check(t, carol, "view", &page),
+        "and inherits to its pages"
+    );
 }
 
 #[test]
@@ -273,9 +311,15 @@ fn nested_groups_resolve() {
 fn unknown_type_or_permission_denies() {
     let (t, e, u, _o, space, _p) = fixture();
     let alice = u[0];
-    assert!(!e.check(t, alice, "delete", &space), "unknown permission denies");
+    assert!(
+        !e.check(t, alice, "delete", &space),
+        "unknown permission denies"
+    );
     let widget = oref("widget", 9);
-    assert!(!e.check(t, alice, "view", &widget), "unknown object type denies");
+    assert!(
+        !e.check(t, alice, "view", &widget),
+        "unknown object type denies"
+    );
 }
 
 // Membership resolution must terminate on a cycle (A∈B, B∈A).
@@ -294,5 +338,8 @@ fn group_cycle_terminates() {
         Tuple::userset(t, b, "member", a, "member"),
     ]);
     let e = Engine::new(store, ExamplePolicy);
-    assert!(!e.check(t, loner, "view", &space), "cycle must terminate and deny");
+    assert!(
+        !e.check(t, loner, "view", &space),
+        "cycle must terminate and deny"
+    );
 }

@@ -61,7 +61,10 @@ pub async fn handle_rpc<Ctx>(
     req: &Value,
 ) -> Option<Value> {
     let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or_default();
+    let method = req
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
 
     let ok = |result: Value| Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     let err = |code: i64, message: &str| {
@@ -78,8 +81,14 @@ pub async fn handle_rpc<Ctx>(
         "tools/list" => ok(json!({ "tools": tool_definitions(reg, allow_writes) })),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-            let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match reg.dispatch(ctx, name, args, allow_writes).await {
                 Ok(v) => ok(json!({
                     "content": [{ "type": "text", "text": v.to_string() }],
@@ -112,7 +121,12 @@ mod tests {
     #[async_trait]
     impl Command<Ctx> for Echo {
         fn meta(&self) -> CommandMeta {
-            CommandMeta { id: "echo.say", summary: "echo text", params: "{ text }", writes: false }
+            CommandMeta {
+                id: "echo.say",
+                summary: "echo text",
+                params: "{ text }",
+                writes: false,
+            }
         }
         async fn run(&self, _c: &Ctx, p: Value) -> Result<Value, CommandError> {
             Ok(json!({ "said": p.get("text").cloned().unwrap_or(Value::Null) }))
@@ -122,7 +136,12 @@ mod tests {
     #[async_trait]
     impl Command<Ctx> for Wipe {
         fn meta(&self) -> CommandMeta {
-            CommandMeta { id: "data.wipe", summary: "delete everything", params: "{}", writes: true }
+            CommandMeta {
+                id: "data.wipe",
+                summary: "delete everything",
+                params: "{}",
+                writes: true,
+            }
         }
         async fn run(&self, _c: &Ctx, _p: Value) -> Result<Value, CommandError> {
             Ok(json!({ "wiped": true }))
@@ -134,22 +153,54 @@ mod tests {
         r.register(Arc::new(Echo)).register(Arc::new(Wipe));
         r
     }
-    const INFO: ServerInfo = ServerInfo { name: "test", version: "0" };
+    const INFO: ServerInfo = ServerInfo {
+        name: "test",
+        version: "0",
+    };
 
     #[tokio::test]
     async fn initialize_reports_protocol_and_tools_capability() {
-        let resp = handle_rpc(&reg(), &Ctx, true, &INFO, &json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).await.unwrap();
+        let resp = handle_rpc(
+            &reg(),
+            &Ctx,
+            true,
+            &INFO,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(resp["result"]["protocolVersion"], PROTOCOL_VERSION);
         assert!(resp["result"]["capabilities"]["tools"].is_object());
     }
 
     #[tokio::test]
     async fn tools_list_hides_writes_for_readonly_scope() {
-        let ro = handle_rpc(&reg(), &Ctx, false, &INFO, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await.unwrap();
-        let names: Vec<&str> = ro["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        let ro = handle_rpc(
+            &reg(),
+            &Ctx,
+            false,
+            &INFO,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = ro["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names, vec!["echo.say"]);
 
-        let full = handle_rpc(&reg(), &Ctx, true, &INFO, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await.unwrap();
+        let full = handle_rpc(
+            &reg(),
+            &Ctx,
+            true,
+            &INFO,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(full["result"]["tools"].as_array().unwrap().len(), 2);
     }
 
@@ -158,18 +209,45 @@ mod tests {
         let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo.say","arguments":{"text":"hi"}}});
         let resp = handle_rpc(&reg(), &Ctx, false, &INFO, &call).await.unwrap();
         assert_eq!(resp["result"]["isError"], json!(false));
-        assert!(resp["result"]["content"][0]["text"].as_str().unwrap().contains("hi"));
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("hi")
+        );
 
         // read-only scope cannot call a writing tool
         let wipe = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"data.wipe","arguments":{}}});
         let resp = handle_rpc(&reg(), &Ctx, false, &INFO, &wipe).await.unwrap();
-        assert_eq!(resp["result"]["isError"], json!(true), "denied write should surface as an error result");
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "denied write should surface as an error result"
+        );
     }
 
     #[tokio::test]
     async fn notifications_get_no_reply_unknown_requests_error() {
-        assert!(handle_rpc(&reg(), &Ctx, true, &INFO, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await.is_none());
-        let resp = handle_rpc(&reg(), &Ctx, true, &INFO, &json!({"jsonrpc":"2.0","id":9,"method":"bogus"})).await.unwrap();
+        assert!(
+            handle_rpc(
+                &reg(),
+                &Ctx,
+                true,
+                &INFO,
+                &json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .await
+            .is_none()
+        );
+        let resp = handle_rpc(
+            &reg(),
+            &Ctx,
+            true,
+            &INFO,
+            &json!({"jsonrpc":"2.0","id":9,"method":"bogus"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(resp["error"]["code"], json!(-32601));
     }
 }

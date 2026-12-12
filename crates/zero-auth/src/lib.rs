@@ -64,7 +64,11 @@ pub fn verify_password(password: &str, phc_hash: &str) -> bool {
     use argon2::{Argon2, PasswordVerifier};
     use password_hash::PasswordHash;
     PasswordHash::new(phc_hash)
-        .map(|ph| Argon2::default().verify_password(password.as_bytes(), &ph).is_ok())
+        .map(|ph| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &ph)
+                .is_ok()
+        })
         .unwrap_or(false)
 }
 
@@ -140,7 +144,10 @@ pub fn token_hash(token: &str) -> String {
 /// Extract a bearer token from an `Authorization` header value, if present and non-empty.
 #[must_use]
 pub fn parse_bearer(authorization: &str) -> Option<&str> {
-    authorization.strip_prefix("Bearer ").map(str::trim).filter(|t| !t.is_empty())
+    authorization
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -167,11 +174,23 @@ mod tests {
     #[test]
     fn verify_credential_handles_known_and_unknown() {
         let h = hash_password("hunter2").expect("hash");
-        assert!(verify_credential("hunter2", Some(&h)), "right password on a known user");
-        assert!(!verify_credential("wrong", Some(&h)), "wrong password on a known user");
-        assert!(!verify_credential("hunter2", None), "unknown user always fails");
+        assert!(
+            verify_credential("hunter2", Some(&h)),
+            "right password on a known user"
+        );
+        assert!(
+            !verify_credential("wrong", Some(&h)),
+            "wrong password on a known user"
+        );
+        assert!(
+            !verify_credential("hunter2", None),
+            "unknown user always fails"
+        );
         // The dummy hash must be a usable PHC string, so the None path really does argon2 work.
-        assert!(dummy_hash().is_some(), "dummy hash available for the timing-equalising path");
+        assert!(
+            dummy_hash().is_some(),
+            "dummy hash available for the timing-equalising path"
+        );
     }
 
     #[test]

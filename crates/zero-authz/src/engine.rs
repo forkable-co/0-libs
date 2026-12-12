@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::policy::{AttrLookup, Policy};
 use crate::ObjectRef;
+use crate::policy::{AttrLookup, Policy};
 
 /// Who (or what) a relation points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,12 +33,22 @@ pub struct Tuple {
 impl Tuple {
     /// `object#relation@user`.
     pub fn user(tenant: Uuid, object: ObjectRef, relation: &str, user: Uuid) -> Self {
-        Self { tenant, object, relation: relation.into(), subject: Subject::User(user) }
+        Self {
+            tenant,
+            object,
+            relation: relation.into(),
+            subject: Subject::User(user),
+        }
     }
     /// `object#relation@target` — a tupleset edge to another object, e.g. a
     /// child's `parent` pointing at its parent.
     pub fn object(tenant: Uuid, object: ObjectRef, relation: &str, target: ObjectRef) -> Self {
-        Self { tenant, object, relation: relation.into(), subject: Subject::Object(target) }
+        Self {
+            tenant,
+            object,
+            relation: relation.into(),
+            subject: Subject::Object(target),
+        }
     }
     /// `object#relation@group#group_relation` — grant a relation to a userset.
     pub fn userset(
@@ -52,7 +62,10 @@ impl Tuple {
             tenant,
             object,
             relation: relation.into(),
-            subject: Subject::Userset { object: group, relation: group_relation.into() },
+            subject: Subject::Userset {
+                object: group,
+                relation: group_relation.into(),
+            },
         }
     }
 }
@@ -75,7 +88,9 @@ impl Attrs {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self { flags: flags.into_iter().map(Into::into).collect() }
+        Self {
+            flags: flags.into_iter().map(Into::into).collect(),
+        }
     }
     /// Set one flag (builder-style).
     pub fn set(&mut self, name: impl Into<String>) -> &mut Self {
@@ -98,7 +113,12 @@ pub trait TupleStore {
     fn has_direct(&self, tenant: Uuid, object: &ObjectRef, relation: &str, user: Uuid) -> bool;
     /// Usersets granted `relation` on `object`, as `(group, group_relation)`
     /// pairs (the subject side of `object#relation@group#group_relation`).
-    fn usersets(&self, tenant: Uuid, object: &ObjectRef, relation: &str) -> Vec<(ObjectRef, String)>;
+    fn usersets(
+        &self,
+        tenant: Uuid,
+        object: &ObjectRef,
+        relation: &str,
+    ) -> Vec<(ObjectRef, String)>;
     /// Object subjects reached from `object` via `relation` (e.g. the parents a
     /// child points at through `parent`).
     fn objects(&self, tenant: Uuid, object: &ObjectRef, relation: &str) -> Vec<ObjectRef>;
@@ -123,7 +143,10 @@ impl MemStore {
     }
     /// Build from a fixed set of tuples (no attributes).
     pub fn with(tuples: Vec<Tuple>) -> Self {
-        Self { tuples, flags: HashMap::new() }
+        Self {
+            tuples,
+            flags: HashMap::new(),
+        }
     }
     /// Add one tuple (incremental seeding).
     pub fn add(&mut self, t: Tuple) {
@@ -154,7 +177,11 @@ impl TupleStore for MemStore {
             .iter()
             .filter_map(|t| {
                 if t.tenant == tenant && &t.object == object && t.relation == relation {
-                    if let Subject::Userset { object: g, relation: r } = &t.subject {
+                    if let Subject::Userset {
+                        object: g,
+                        relation: r,
+                    } = &t.subject
+                    {
                         return Some((g.clone(), r.clone()));
                     }
                 }
