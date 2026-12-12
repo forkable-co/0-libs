@@ -119,7 +119,7 @@ pub struct NewToken {
     pub prefix: String,
 }
 
-/// Mint a token: `prefix` (e.g. `"plan0_"`) + 24 random bytes, hex-encoded.
+/// Mint a token: `prefix` (e.g. `"app_"`) + 24 random bytes, hex-encoded.
 pub fn generate_token(prefix: &str) -> NewToken {
     use rand_core::RngCore;
     let mut bytes = [0u8; 24];
@@ -176,9 +176,9 @@ mod tests {
 
     #[test]
     fn tokens_are_unique_prefixed_and_hash_stably() {
-        let a = generate_token("plan0_");
-        let b = generate_token("plan0_");
-        assert!(a.raw.starts_with("plan0_"));
+        let a = generate_token("app_");
+        let b = generate_token("app_");
+        assert!(a.raw.starts_with("app_"));
         assert_ne!(a.raw, b.raw, "two tokens must differ");
         assert_eq!(a.prefix, &a.raw[..12]);
         assert_eq!(token_hash(&a.raw), a.hash);
