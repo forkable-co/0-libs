@@ -16,6 +16,7 @@ the command layer — that every app builds on, so a security fix lands once and
 | [`zero-command`](crates/zero-command) | `zero_command` | command registry — the audit/undo/agent-control spine | ✅ the moat |
 | [`zero-http`](crates/zero-http) | `zero_http` | shared `AppError` → clean HTTP responses (more scaffolding to come) | ✅ seeded |
 | `zero-authz` | `zero_authz` | the ReBAC check layer (engine is generic; object types stay in the app) | ⏳ next |
+| [`zero-i18n`](crates/zero-i18n) | `zero_i18n` | i18n runtime: reads the [`0-i18n`](https://github.com/forkable-co/0-i18n) TSV catalogs (locale→base→English, plurals, placeholders). Catalog **data** lives in `0-i18n`, embedded at build time. | 🌱 seeded |
 
 Crate names use `zero-` because a Rust crate name can't start with a digit; the repo and the brand are `0`.
 

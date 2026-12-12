@@ -1,0 +1,20 @@
+[package]
+name = "zero-i18n"
+description = "Shared i18n runtime for the forkable-co 0 suite: parses the 0-i18n TSV catalogs, resolves locale→base→English, selects plurals and fills placeholders. Catalog DATA lives in the 0-i18n repo and is embedded at build time; this crate is the code that reads it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "zero_i18n"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Intentionally dependency-free for now. Plural-category selection is isolated in `plural::category`;
+# swap it for `intl_pluralrules` (the CLDR port that mirrors JS `Intl.PluralRules`, as @0/i18n uses)
+# to extend beyond the built-in locales. The conformance suite in 0-i18n guards the two runtimes'
+# agreement across that change.
