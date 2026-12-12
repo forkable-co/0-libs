@@ -1,0 +1,5 @@
+# Shipped code must not panic (0-contrib standards/rust.md §1); tests may use unwrap/expect/panic
+# freely — a failing assertion is the point of a test.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

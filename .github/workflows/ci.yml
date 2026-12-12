@@ -1,0 +1,41 @@
+# CI gates for 0-libs (the shared substrate crates). All jobs must pass to merge.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # NOTE: a `cargo fmt --all --check` gate is intentionally deferred — the existing code predates CI
+  # and is not rustfmt-clean. Add this job after a one-off `cargo fmt --all` pass (its own PR), to
+  # avoid a mass reformat landing on top of in-flight branches.
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Integration tests that need Postgres are #[ignore]d; the default run is DB-free.
+      - run: cargo test --workspace
+
+  # The core/adapter boundary: no substrate crate may depend on an app or an app's platform kernel.
+  boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/check-core-boundary.sh
