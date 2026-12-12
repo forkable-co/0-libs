@@ -11,8 +11,8 @@ the command layer — that every app builds on, so a security fix lands once and
 
 | Crate | Lib name | What it is | Status |
 |-------|----------|------------|--------|
-| [`zero-tenant`](crates/zero-tenant) | `zero_tenant` | Postgres RLS tenant scoping (`begin_tenant`, `app.tenant_id`) | ✅ extracted from plan0 |
-| [`zero-auth`](crates/zero-auth) | `zero_auth` | argon2 passwords, API-token hashing, session + bearer identity | ✅ extracted from plan0 |
+| [`zero-tenant`](crates/zero-tenant) | `zero_tenant` | Postgres RLS tenant scoping (`begin_tenant`, `app.tenant_id`) | ✅ extracted |
+| [`zero-auth`](crates/zero-auth) | `zero_auth` | argon2 passwords, API-token hashing, session + bearer identity | ✅ extracted |
 | [`zero-command`](crates/zero-command) | `zero_command` | command registry — the audit/undo/agent-control spine | ✅ the moat |
 | [`zero-http`](crates/zero-http) | `zero_http` | shared `AppError` → clean HTTP responses (more scaffolding to come) | ✅ seeded |
 | `zero-authz` | `zero_authz` | the ReBAC check layer (engine is generic; object types stay in the app) | ⏳ next |
