@@ -2,8 +2,8 @@
 //! computed. The [`Engine`](crate::Engine) owns the relationship walk; a
 //! [`Policy`] owns the schema — object types, permission names, and inheritance.
 //!
-//! This is the seam that keeps the engine free of any one app's model. plan0's
-//! Org/Space/Page rules, type0's and care0's different models, all live in their
+//! This is the seam that keeps the engine free of any one app's model. the app's
+//! Org/Space/Page rules, other apps' different models, all live in their
 //! own `Policy` impl; the substrate never learns their names.
 
 use std::borrow::Cow;

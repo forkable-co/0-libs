@@ -23,7 +23,7 @@
 //! learning what any flag means.
 //!
 //! See `docs/zero-authz-design.md` for the rationale, and
-//! `tests/plan0_policy.rs` for a complete worked `Policy` (plan0's Org/Space/Page
+//! `tests/example_policy.rs` for a complete worked `Policy` (the app's Org/Space/Page
 //! model, including a privacy override) and the behavioural spec it must satisfy.
 
 use std::borrow::Cow;

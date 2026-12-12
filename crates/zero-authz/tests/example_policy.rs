@@ -1,6 +1,6 @@
-//! Acceptance gate for the extraction: plan0's Org/Space/Page model expressed as
-//! a [`Policy`], exercised by plan0's original engine tests ported verbatim in
-//! behaviour. If these pass, `zero-authz` reproduces plan0's authorization
+//! Acceptance gate for the extraction: the app's Org/Space/Page model expressed as
+//! a [`Policy`], exercised by the app's original engine tests ported verbatim in
+//! behaviour. If these pass, `zero-authz` reproduces the app's authorization
 //! exactly — object model, guest scoping, group resolution, tenant isolation,
 //! and the privacy override (now a guarded arm of the policy, not a special case
 //! in the engine).
@@ -10,11 +10,11 @@
 use uuid::Uuid;
 use zero_authz::{AttrLookup, Engine, MemStore, ObjectRef, Policy, Rule, Tuple};
 
-/// plan0's authorization schema. This is the ~60 lines that stay in the app: the
+/// the app's authorization schema. This is the ~60 lines that stay in the app: the
 /// substrate never sees these names.
-struct Plan0Policy;
+struct ExamplePolicy;
 
-impl Policy for Plan0Policy {
+impl Policy for ExamplePolicy {
     fn rule(&self, typ: &str, perm: &str, attrs: &dyn AttrLookup) -> Rule {
         // A private space/page no longer inherits view/edit from its parent's
         // view/edit — only from its parent's `manage`, so the parent's managers
@@ -57,7 +57,7 @@ fn oref(typ: &'static str, n: u8) -> ObjectRef {
     ObjectRef::new(typ, id(n))
 }
 
-type E = Engine<MemStore, Plan0Policy>;
+type E = Engine<MemStore, ExamplePolicy>;
 
 // Fixture: org O ⊃ space S ⊃ page P, in tenant T.
 //   alice  = org admin
@@ -84,7 +84,7 @@ fn fixture() -> (Uuid, E, [Uuid; 6], ObjectRef, ObjectRef, ObjectRef) {
         Tuple::userset(t, space.clone(), "viewer", group.clone(), "member"),
         Tuple::user(t, group, "member", erin),
     ]);
-    (t, Engine::new(store, Plan0Policy), [alice, bob, carol, dave, erin, frank], org, space, page)
+    (t, Engine::new(store, ExamplePolicy), [alice, bob, carol, dave, erin, frank], org, space, page)
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn private_page_hides_from_space_members_but_not_managers() {
         Tuple::user(t, page.clone(), "editor", dave),
     ]);
     store.set_flag(page.clone(), "private");
-    let e = Engine::new(store, Plan0Policy);
+    let e = Engine::new(store, ExamplePolicy);
 
     // Managers (org admin, space owner) still reach the private page.
     assert!(e.check(t, alice, "view", &page), "org admin keeps governance view");
@@ -209,7 +209,7 @@ fn private_space_hides_from_org_members_but_not_admins() {
         Tuple::user(t, space.clone(), "viewer", carol),
     ]);
     store.set_flag(space.clone(), "private");
-    let e = Engine::new(store, Plan0Policy);
+    let e = Engine::new(store, ExamplePolicy);
 
     // Org admin still reaches the private space and its pages.
     assert!(e.check(t, alice, "view", &space), "admin keeps view of private space");
@@ -241,7 +241,7 @@ fn public_page_still_inherits_view() {
             Tuple::user(t, org, "member", bob),
             Tuple::user(t, space, "viewer", carol),
         ]),
-        Plan0Policy,
+        ExamplePolicy,
     );
     assert!(e.check(t, carol, "view", &page));
     assert!(e.check(t, bob, "view", &page));
@@ -263,7 +263,7 @@ fn nested_groups_resolve() {
         Tuple::userset(t, outer, "member", inner.clone(), "member"),
         Tuple::user(t, inner, "member", user),
     ]);
-    let e = Engine::new(store, Plan0Policy);
+    let e = Engine::new(store, ExamplePolicy);
     assert!(e.check(t, user, "view", &space));
 }
 
@@ -293,6 +293,6 @@ fn group_cycle_terminates() {
         Tuple::userset(t, a.clone(), "member", b.clone(), "member"),
         Tuple::userset(t, b, "member", a, "member"),
     ]);
-    let e = Engine::new(store, Plan0Policy);
+    let e = Engine::new(store, ExamplePolicy);
     assert!(!e.check(t, loner, "view", &space), "cycle must terminate and deny");
 }
