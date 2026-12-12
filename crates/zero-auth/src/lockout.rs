@@ -44,7 +44,10 @@ pub struct Policy {
 impl Default for Policy {
     /// Five failures, locked for fifteen minutes.
     fn default() -> Self {
-        Self { max_failures: 5, lockout: Duration::from_secs(15 * 60) }
+        Self {
+            max_failures: 5,
+            lockout: Duration::from_secs(15 * 60),
+        }
     }
 }
 
@@ -57,7 +60,11 @@ pub struct LockedOut {
 
 impl core::fmt::Display for LockedOut {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "account locked; retry after {}s", self.retry_after.as_secs())
+        write!(
+            f,
+            "account locked; retry after {}s",
+            self.retry_after.as_secs()
+        )
     }
 }
 impl std::error::Error for LockedOut {}

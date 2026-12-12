@@ -50,8 +50,14 @@ pub fn current_bearer() -> Option<CurrentUser> {
 
 /// Write the logged-in identity into the session.
 pub async fn set_session(session: &Session, user: CurrentUser) -> Result<(), SessionWriteError> {
-    session.insert(K_UID, user.user_id).await.map_err(|_| SessionWriteError)?;
-    session.insert(K_TID, user.tenant_id).await.map_err(|_| SessionWriteError)?;
+    session
+        .insert(K_UID, user.user_id)
+        .await
+        .map_err(|_| SessionWriteError)?;
+    session
+        .insert(K_TID, user.tenant_id)
+        .await
+        .map_err(|_| SessionWriteError)?;
     Ok(())
 }
 

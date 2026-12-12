@@ -73,7 +73,9 @@ pub struct Registry<Ctx> {
 
 impl<Ctx> Default for Registry<Ctx> {
     fn default() -> Self {
-        Self { by_id: BTreeMap::new() }
+        Self {
+            by_id: BTreeMap::new(),
+        }
     }
 }
 
@@ -119,7 +121,10 @@ impl<Ctx> Registry<Ctx> {
         params: Value,
         allow_writes: bool,
     ) -> Result<Value, CommandError> {
-        let cmd = self.by_id.get(id).ok_or_else(|| CommandError::Unknown(id.to_string()))?;
+        let cmd = self
+            .by_id
+            .get(id)
+            .ok_or_else(|| CommandError::Unknown(id.to_string()))?;
         if cmd.meta().writes && !allow_writes {
             return Err(CommandError::Denied);
         }
@@ -140,7 +145,12 @@ mod tests {
     #[async_trait::async_trait]
     impl Command<Ctx> for Get {
         fn meta(&self) -> CommandMeta {
-            CommandMeta { id: "count.get", summary: "read the tally", params: "{}", writes: false }
+            CommandMeta {
+                id: "count.get",
+                summary: "read the tally",
+                params: "{}",
+                writes: false,
+            }
         }
         async fn run(&self, ctx: &Ctx, _p: Value) -> Result<Value, CommandError> {
             Ok(json!({ "count": *ctx.tally.lock().unwrap() }))
@@ -151,10 +161,18 @@ mod tests {
     #[async_trait::async_trait]
     impl Command<Ctx> for Add {
         fn meta(&self) -> CommandMeta {
-            CommandMeta { id: "count.add", summary: "add n", params: "{ n }", writes: true }
+            CommandMeta {
+                id: "count.add",
+                summary: "add n",
+                params: "{ n }",
+                writes: true,
+            }
         }
         async fn run(&self, ctx: &Ctx, p: Value) -> Result<Value, CommandError> {
-            let n = p.get("n").and_then(|v| v.as_i64()).ok_or_else(|| CommandError::BadParams("n".into()))?;
+            let n = p
+                .get("n")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| CommandError::BadParams("n".into()))?;
             let mut t = ctx.tally.lock().unwrap();
             *t += n;
             Ok(json!({ "count": *t }))
@@ -170,33 +188,54 @@ mod tests {
     #[tokio::test]
     async fn dispatch_reads_and_writes() {
         let r = registry();
-        let ctx = Ctx { tally: std::sync::Mutex::new(0) };
-        let out = r.dispatch(&ctx, "count.add", json!({ "n": 5 }), true).await.unwrap();
+        let ctx = Ctx {
+            tally: std::sync::Mutex::new(0),
+        };
+        let out = r
+            .dispatch(&ctx, "count.add", json!({ "n": 5 }), true)
+            .await
+            .unwrap();
         assert_eq!(out, json!({ "count": 5 }));
-        let out = r.dispatch(&ctx, "count.get", json!({}), false).await.unwrap();
+        let out = r
+            .dispatch(&ctx, "count.get", json!({}), false)
+            .await
+            .unwrap();
         assert_eq!(out, json!({ "count": 5 }));
     }
 
     #[tokio::test]
     async fn write_scope_is_enforced() {
         let r = registry();
-        let ctx = Ctx { tally: std::sync::Mutex::new(0) };
+        let ctx = Ctx {
+            tally: std::sync::Mutex::new(0),
+        };
         // read-only agent cannot run a writing command, even by id
-        let err = r.dispatch(&ctx, "count.add", json!({ "n": 1 }), false).await.unwrap_err();
+        let err = r
+            .dispatch(&ctx, "count.add", json!({ "n": 1 }), false)
+            .await
+            .unwrap_err();
         assert!(matches!(err, CommandError::Denied));
-        assert_eq!(*ctx.tally.lock().unwrap(), 0, "the write must not have happened");
+        assert_eq!(
+            *ctx.tally.lock().unwrap(),
+            0,
+            "the write must not have happened"
+        );
     }
 
     #[tokio::test]
     async fn unknown_and_bad_params() {
         let r = registry();
-        let ctx = Ctx { tally: std::sync::Mutex::new(0) };
+        let ctx = Ctx {
+            tally: std::sync::Mutex::new(0),
+        };
         assert!(matches!(
             r.dispatch(&ctx, "nope", json!({}), true).await.unwrap_err(),
             CommandError::Unknown(_)
         ));
         assert!(matches!(
-            r.dispatch(&ctx, "count.add", json!({}), true).await.unwrap_err(),
+            r.dispatch(&ctx, "count.add", json!({}), true)
+                .await
+                .unwrap_err(),
             CommandError::BadParams(_)
         ));
     }

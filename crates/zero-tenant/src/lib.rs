@@ -46,7 +46,11 @@ pub async fn set_user(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> sqlx::R
     set_config(tx, USER_KEY, &user.to_string()).await
 }
 
-async fn set_config(tx: &mut Transaction<'_, Postgres>, key: &str, value: &str) -> sqlx::Result<()> {
+async fn set_config(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    value: &str,
+) -> sqlx::Result<()> {
     // `set_config(key, value, is_local = true)` — scoped to this transaction, so a pooled connection
     // carries no tenant state between checkouts.
     sqlx::query("select set_config($1, $2, true)")
