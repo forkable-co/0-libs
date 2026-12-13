@@ -205,7 +205,8 @@ fn fill(template: &str, args: &[(&str, &str)]) -> String {
 mod tests {
     use super::*;
 
-    const FR_COMMON: &str = "# Clean room:\n\tSave\tEnregistrer\n\tMember\tMembre\n@plural\t{n} page|{n} pages\t{n} page|{n} pages\n";
+    // French plural rows carry 3 forms: one | many | other.
+    const FR_COMMON: &str = "# Clean room:\n\tSave\tEnregistrer\n\tMember\tMembre\n@plural\t{n} page|{n} pages\t{n} page|{n} pages|{n} pages\n";
     const FR_TYPE0: &str = "# Clean room:\n\tMember\tCollaborateur\n";
 
     fn fr() -> I18n {
