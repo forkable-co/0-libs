@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zero-tenant", "crates/zero-auth", "crates/zero-command", "crates/zero-http", "crates/zero-authz", "crates/zero-i18n"]
+members = ["crates/zero-tenant", "crates/zero-auth", "crates/zero-command", "crates/zero-http", "crates/zero-authz", "crates/zero-i18n", "crates/zero-llm"]
 
 [workspace.package]
 edition = "2024"
@@ -19,6 +19,10 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 tower-sessions = "0.13"
 tokio = { version = "1", features = ["rt"] }
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+thiserror = "2"
 
 [workspace.lints.clippy]
 # Shipped code must not panic (0-contrib / rust.md §1).
