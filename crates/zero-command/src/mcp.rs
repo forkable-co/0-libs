@@ -121,12 +121,7 @@ mod tests {
     #[async_trait]
     impl Command<Ctx> for Echo {
         fn meta(&self) -> CommandMeta {
-            CommandMeta {
-                id: "echo.say",
-                summary: "echo text",
-                params: "{ text }",
-                writes: false,
-            }
+            CommandMeta::new("echo.say", "echo text", "{ text }", false)
         }
         async fn run(&self, _c: &Ctx, p: Value) -> Result<Value, CommandError> {
             Ok(json!({ "said": p.get("text").cloned().unwrap_or(Value::Null) }))
@@ -136,12 +131,7 @@ mod tests {
     #[async_trait]
     impl Command<Ctx> for Wipe {
         fn meta(&self) -> CommandMeta {
-            CommandMeta {
-                id: "data.wipe",
-                summary: "delete everything",
-                params: "{}",
-                writes: true,
-            }
+            CommandMeta::new("data.wipe", "delete everything", "{}", true)
         }
         async fn run(&self, _c: &Ctx, _p: Value) -> Result<Value, CommandError> {
             Ok(json!({ "wiped": true }))

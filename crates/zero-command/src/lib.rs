@@ -23,18 +23,118 @@ use serde_json::Value;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 
-/// Static description of a command, surfaced to agents, menus and CLIs.
+/// How much care a command needs before it runs. Drives an app's confirm step (a read or a `Safe`
+/// write runs on a click; `Guarded`/`Costly` prompt first). Independent of [`CommandMeta::writes`],
+/// which is the hard read/write-scope gate.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Risk {
+    /// Reversible and cheap — run on a click (any read; a trivial refresh).
+    #[default]
+    Safe,
+    /// Needs an explicit confirm (e.g. pause a schedule).
+    Guarded,
+    /// Confirm plus a clear statement of cost/irreversibility (e.g. backfill history).
+    Costly,
+}
+
+/// One input a command takes, described so a UI can render a plain-language form without knowing the
+/// command. Optional: reads usually take none, and an agent can rely on the free-text [`CommandMeta::params`]
+/// doc instead.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ParamSpec {
+    /// Machine name (the JSON key).
+    pub name: String,
+    /// Human label for a form field.
+    pub label: String,
+    /// UI widget hint: `text` | `date` | `choice` | `cadence` | `number`.
+    pub kind: String,
+    /// Whether the input is required.
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Description of a command, surfaced to agents, menus and CLIs. Build one with [`CommandMeta::new`]
+/// (the lean core — id, summary, param doc, writes) plus the chainable setters for the richer,
+/// optional fields an app UI uses ([`description`](Self::description), [`risk`](Self::risk),
+/// [`scopes`](Self::scopes), [`param_schema`](Self::param_schema)).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CommandMeta {
     /// Stable, namespaced id, e.g. `"card.update"`.
-    pub id: &'static str,
-    /// One line on what it does.
-    pub summary: &'static str,
+    pub id: String,
+    /// One line on what it does (a plain-language verb).
+    pub summary: String,
+    /// A longer explanation, when one line isn't enough. Empty ⇒ omitted.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
     /// Agent-readable parameter documentation (e.g. a JSON shape: `{ id, title?, status? }`).
-    pub params: &'static str,
+    pub params: String,
+    /// Structured parameter hints for a form UI. Empty ⇒ omitted (the free-text `params` suffices).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub param_schema: Vec<ParamSpec>,
     /// Whether the command mutates state — one audit entry / one undo step. Read-only commands are safe
     /// to expose to an agent that only has read scope.
     pub writes: bool,
+    /// How much care it needs before running (the confirm step). Defaults to [`Risk::Safe`].
+    pub risk: Risk,
+    /// Capability scopes a caller must hold. Empty ⇒ no app-level scope beyond the write gate.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+impl CommandMeta {
+    /// The lean core of a command's description: a namespaced `id`, a one-line `summary`, an
+    /// agent-readable `params` doc, and whether it `writes`. The richer fields default (no
+    /// description, [`Risk::Safe`], no scopes, no param schema) — set them with the builders.
+    pub fn new(
+        id: impl Into<String>,
+        summary: impl Into<String>,
+        params: impl Into<String>,
+        writes: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            summary: summary.into(),
+            description: String::new(),
+            params: params.into(),
+            param_schema: Vec::new(),
+            writes,
+            risk: Risk::Safe,
+            scopes: Vec::new(),
+        }
+    }
+
+    /// Add a longer explanation beyond the one-line summary.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    /// Set the confirm-step risk level.
+    #[must_use]
+    pub fn risk(mut self, risk: Risk) -> Self {
+        self.risk = risk;
+        self
+    }
+
+    /// Set the capability scopes a caller must hold.
+    #[must_use]
+    pub fn scopes<I, S>(mut self, scopes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scopes = scopes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the structured parameter hints for a form UI.
+    #[must_use]
+    pub fn param_schema(mut self, param_schema: Vec<ParamSpec>) -> Self {
+        self.param_schema = param_schema;
+        self
+    }
 }
 
 /// Why a command could not run.
@@ -68,7 +168,7 @@ pub trait Command<Ctx>: Send + Sync {
 
 /// A set of commands sharing one application context type.
 pub struct Registry<Ctx> {
-    by_id: BTreeMap<&'static str, Arc<dyn Command<Ctx>>>,
+    by_id: BTreeMap<String, Arc<dyn Command<Ctx>>>,
 }
 
 impl<Ctx> Default for Registry<Ctx> {
@@ -145,12 +245,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Command<Ctx> for Get {
         fn meta(&self) -> CommandMeta {
-            CommandMeta {
-                id: "count.get",
-                summary: "read the tally",
-                params: "{}",
-                writes: false,
-            }
+            CommandMeta::new("count.get", "read the tally", "{}", false)
         }
         async fn run(&self, ctx: &Ctx, _p: Value) -> Result<Value, CommandError> {
             Ok(json!({ "count": *ctx.tally.lock().unwrap() }))
@@ -161,12 +256,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Command<Ctx> for Add {
         fn meta(&self) -> CommandMeta {
-            CommandMeta {
-                id: "count.add",
-                summary: "add n",
-                params: "{ n }",
-                writes: true,
-            }
+            CommandMeta::new("count.add", "add n", "{ n }", true)
         }
         async fn run(&self, ctx: &Ctx, p: Value) -> Result<Value, CommandError> {
             let n = p
@@ -244,8 +334,8 @@ mod tests {
     fn callable_filters_by_write_scope() {
         let r = registry();
         let read_only: Vec<_> = r.callable(false).into_iter().map(|m| m.id).collect();
-        assert_eq!(read_only, vec!["count.get"]);
+        assert_eq!(read_only, vec!["count.get".to_string()]);
         let full: Vec<_> = r.callable(true).into_iter().map(|m| m.id).collect();
-        assert_eq!(full, vec!["count.add", "count.get"]); // id-sorted
+        assert_eq!(full, vec!["count.add".to_string(), "count.get".to_string()]); // id-sorted
     }
 }
