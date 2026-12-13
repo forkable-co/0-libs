@@ -66,9 +66,14 @@ impl I18n {
     }
 
     /// The translation for a context-qualified string (a label or `@msg`/`@id` row), filling
-    /// placeholders from `args`.
+    /// placeholders from `args`. A label context with no row falls back to the plain (`""`) row
+    /// before the English key, per the catalog-format spec.
     pub fn tc(&self, context: &str, source: &str, args: &[(&str, &str)]) -> String {
-        fill(self.lookup(context, source).unwrap_or(source), args)
+        let hit = self
+            .lookup(context, source)
+            .or_else(|| self.lookup("", source))
+            .unwrap_or(source);
+        fill(hit, args)
     }
 
     /// Select a plural form for `count` and fill `{n}`. `source` is the English `one|other`.
@@ -229,6 +234,15 @@ mod tests {
     fn region_falls_back_to_base() {
         let i = I18n::new(&[("pt", "# Clean room:\n\tSave\tSalvar\n", "")], "pt-br");
         assert_eq!(i.t("Save"), "Salvar");
+    }
+
+    #[test]
+    fn tc_falls_back_label_then_plain_then_english() {
+        let common = "# Clean room:\n\tPreview\tAperçu\nmenu\tPreview\tAperçu (menu)\n";
+        let i = I18n::new(&[("fr", common, "")], "fr");
+        assert_eq!(i.tc("menu", "Preview", &[]), "Aperçu (menu)"); // label row
+        assert_eq!(i.tc("toolbar", "Preview", &[]), "Aperçu"); // label miss → plain
+        assert_eq!(i.tc("toolbar", "Zoom", &[]), "Zoom"); // both miss → English
     }
 
     #[test]
