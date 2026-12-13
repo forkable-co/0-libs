@@ -3,9 +3,10 @@
 //! any OpenAI-compatible chat-completions endpoint ([`OpenAiProvider`], e.g. vLLM / Ollama / an
 //! external OpenAI-shaped API).
 //!
-//! The suite had four near-identical copies of this client (care0's intent planner, data0's planner,
-//! kariz's generator, type0's embedder share the same two HTTP shapes). This crate is the one place
-//! that speaks the wire format, so a fix (a thinking-block parse, an auth header) lands once.
+//! The suite had near-identical copies of this client (care0's intent planner, data0's planner,
+//! kariz's generator) plus type0's embedder — the same OpenAI-shaped HTTP wire format. This crate is
+//! the one place that speaks it, so a fix (a thinking-block parse, an auth header) lands once. Text
+//! embeddings live here too: see [`EmbeddingProvider`], [`OpenAiEmbedder`] and [`MockEmbedder`].
 //!
 //! # What this crate deliberately does NOT do
 //! Environment-variable names differ per app (`PLANNER_*`, `ANTHROPIC_*`, `KARIZ_*`), and so do the
@@ -28,10 +29,12 @@
 //! ```
 
 mod anthropic;
+mod embeddings;
 mod mock;
 mod openai;
 
 pub use anthropic::AnthropicProvider;
+pub use embeddings::{EmbeddingProvider, MockEmbedder, OpenAiEmbedder};
 pub use mock::MockProvider;
 pub use openai::OpenAiProvider;
 
