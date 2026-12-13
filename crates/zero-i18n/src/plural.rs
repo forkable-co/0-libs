@@ -2,77 +2,53 @@
 //!
 //! A catalog lists a locale's plural forms `|`-separated, in CLDR order (`zero`, `one`, `two`,
 //! `few`, `many`, `other`, omitting those the language does not use — see
-//! `0-i18n/docs/catalog-format.md`). Given a count, we pick the CLDR category and return the form
-//! at its index among the categories the language uses.
+//! `0-i18n/docs/catalog-format.md`): French is `one|many|other` (3 forms), Russian
+//! `one|few|many|other` (4), English `one|other` (2).
 //!
-//! The category tables below are built in for the locales the suite ships. To extend coverage,
-//! replace [`category`] with `intl_pluralrules` (the CLDR port that mirrors JS
-//! `Intl.PluralRules`, as `@0/i18n` uses) — the ordered-category lists come from CLDR then, not
-//! this file. The conformance suite in `0-i18n` guards that both runtimes still agree.
+//! `intl_pluralrules` classifies a count into its CLDR category (the Rust counterpart to JS
+//! `Intl.PluralRules`, which `@0/i18n` uses); [`categories`] gives the locale's category list in
+//! canonical order, which the forms index into. The `0-i18n` conformance suite asserts the Rust
+//! and TS runtimes agree on every case.
 
-/// CLDR cardinal categories, in canonical order.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Category {
-    Zero,
-    One,
-    Two,
-    Few,
-    Many,
-    Other,
-}
+use icu::locale::Locale;
+use icu::plurals::{PluralCategory, PluralRuleType, PluralRules};
 
-use Category::*;
+use PluralCategory::{Few, Many, One, Other, Two, Zero};
 
-/// The ordered categories a language uses for cardinals (what the `|` forms map onto).
-fn categories(lang: &str) -> &'static [Category] {
+/// The CLDR cardinal categories a language uses, in canonical order (matches
+/// `Intl.PluralRules(lang).resolvedOptions().pluralCategories`). Extend as locales are added; an
+/// unknown language is treated as English-like.
+fn categories(lang: &str) -> &'static [PluralCategory] {
     match lang {
         "ja" | "zh" | "ko" | "vi" | "th" => &[Other],
-        "fr" | "en" | "de" | "es" | "it" | "nl" | "pt" => &[One, Other],
-        "ru" | "uk" | "pl" => &[One, Few, Many],
+        "fr" => &[One, Many, Other],
+        "en" | "de" | "es" | "it" | "nl" | "pt" => &[One, Other],
+        "ru" | "uk" | "pl" => &[One, Few, Many, Other],
         "ar" => &[Zero, One, Two, Few, Many, Other],
-        // Unknown language: treat as English-like (one/other).
         _ => &[One, Other],
     }
 }
 
-/// The CLDR cardinal category for `count` in `lang`.
-///
-/// Built-in rules for the shipped locales. `_ =>` treats an unknown language as English.
-fn category(lang: &str, count: i64) -> Category {
-    let n = count.unsigned_abs();
-    match lang {
-        "ja" | "zh" | "ko" | "vi" | "th" => Other,
-        "fr" => {
-            if n == 0 || n == 1 {
-                One
-            } else {
-                Other
-            }
-        }
-        // English-like: one iff n == 1.
-        _ => {
-            if n == 1 {
-                One
-            } else {
-                Other
-            }
-        }
-    }
-}
-
-/// Pick the plural form from `forms` for `count` in `lang`. Returns `None` if the form list does
-/// not line up with the language's categories, so the caller can fall back to English.
+/// Pick the plural form from `forms` for `count` in `lang`. Returns `None` only if `forms` is
+/// empty; a form list that does not match the language's category count falls back to the last
+/// form (`other`), and a locale the rules can't build does too, so the caller shows English.
 pub fn select<'a>(lang: &str, count: i64, forms: &[&'a str]) -> Option<&'a str> {
-    let cats = categories(lang);
+    let base = lang.split('-').next().unwrap_or(lang);
+    let cats = categories(base);
     if forms.len() != cats.len() {
-        // Catalog lists a different number of forms than the language uses: last form is the
-        // safest general choice ("other"); let the caller decide via None if even that is absent.
         return forms.last().copied();
     }
-    let want = category(lang, count);
+    let Ok(locale) = lang.parse::<Locale>() else {
+        return forms.last().copied();
+    };
+    let Ok(rules) = PluralRules::try_new((&locale).into(), PluralRuleType::Cardinal.into()) else {
+        return forms.last().copied();
+    };
+    let cat = rules.category_for(count.unsigned_abs());
     let idx = cats
         .iter()
-        .position(|c| *c == want)
+        .position(|c| *c == cat)
+        .or_else(|| cats.iter().position(|c| *c == Other))
         .unwrap_or(cats.len() - 1);
     forms.get(idx).copied()
 }
@@ -82,17 +58,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn french_zero_and_one_are_singular() {
-        let forms = ["{n} page", "{n} pages"];
-        assert_eq!(select("fr", 0, &forms), Some("{n} page"));
-        assert_eq!(select("fr", 1, &forms), Some("{n} page"));
-        assert_eq!(select("fr", 2, &forms), Some("{n} pages"));
+    fn french_has_three_forms_one_many_other() {
+        // one | many | other
+        let forms = ["{n} épopée", "{n} épopées(many)", "{n} épopées"];
+        assert_eq!(select("fr", 1, &forms), Some("{n} épopée"));
+        assert_eq!(select("fr", 0, &forms), Some("{n} épopée")); // French 0 is 'one'
+        assert_eq!(select("fr", 3, &forms), Some("{n} épopées"));
+        assert_eq!(select("fr", 1_000_000, &forms), Some("{n} épopées(many)"));
     }
 
     #[test]
-    fn english_only_one_is_singular() {
+    fn english_has_two_forms() {
         let forms = ["{n} page", "{n} pages"];
-        assert_eq!(select("en", 0, &forms), Some("{n} pages"));
         assert_eq!(select("en", 1, &forms), Some("{n} page"));
+        assert_eq!(select("en", 0, &forms), Some("{n} pages"));
+    }
+
+    #[test]
+    fn region_uses_base_language_rules() {
+        let forms = ["{n} page", "{n} pages"];
+        assert_eq!(select("pt-br", 1, &forms), Some("{n} page"));
     }
 }

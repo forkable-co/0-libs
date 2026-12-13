@@ -14,7 +14,6 @@ name = "zero_i18n"
 workspace = true
 
 [dependencies]
-# Intentionally dependency-free for now. Plural-category selection is isolated in `plural::category`;
-# swap it for `intl_pluralrules` (the CLDR port that mirrors JS `Intl.PluralRules`, as @0/i18n uses)
-# to extend beyond the built-in locales. The conformance suite in 0-i18n guards the two runtimes'
-# agreement across that change.
+# ICU4X cardinal plural rules — tracks current CLDR like V8/Node's Intl, so this runtime classifies
+# a count into the same category as `@0/i18n`. The 0-i18n conformance suite guards the agreement.
+icu = "2"
