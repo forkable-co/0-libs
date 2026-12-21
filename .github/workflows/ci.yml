@@ -10,6 +10,13 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# A newer push to a PR branch cancels its older, now-stale run (the saving on
+# active branches); every push to main keeps its own run_id group so main builds
+# always run to completion for the record.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   fmt:
     runs-on: ubuntu-latest
