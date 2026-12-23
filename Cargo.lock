@@ -2827,6 +2827,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero-live"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "zero-llm"
 version = "0.1.0"
 dependencies = [

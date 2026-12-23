@@ -1,0 +1,22 @@
+[package]
+name = "zero-live"
+description = "Warm per-(tenant, entity) live editing sessions + per-key patch broadcast for the forkable-co 0 suite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "zero_live"
+
+[lints]
+workspace = true
+
+[dependencies]
+uuid = { workspace = true }
+# `broadcast` lives in tokio::sync; union with the workspace's `rt` feature.
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
