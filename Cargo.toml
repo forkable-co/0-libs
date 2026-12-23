@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zero-tenant", "crates/zero-auth", "crates/zero-command", "crates/zero-http", "crates/zero-authz", "crates/zero-i18n", "crates/zero-llm"]
+members = ["crates/zero-tenant", "crates/zero-auth", "crates/zero-command", "crates/zero-http", "crates/zero-authz", "crates/zero-i18n", "crates/zero-llm", "crates/zero-live"]
 
 [workspace.package]
 edition = "2024"
