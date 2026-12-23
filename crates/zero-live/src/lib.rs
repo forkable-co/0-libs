@@ -292,9 +292,16 @@ mod tests {
         // A second get_or_insert for the same key returns the SAME warm session,
         // not a new one built from the passed ctx, and keeps the first version.
         let b = store.get_or_insert(k, ctx("second"), 99);
-        assert!(Arc::ptr_eq(&a.ctx, &b.ctx), "same entity → same live session");
+        assert!(
+            Arc::ptr_eq(&a.ctx, &b.ctx),
+            "same entity → same live session"
+        );
         assert_eq!(&*b.ctx, "first", "kept the first context");
-        assert_eq!(b.version.load(Ordering::SeqCst), 1, "kept the first version");
+        assert_eq!(
+            b.version.load(Ordering::SeqCst),
+            1,
+            "kept the first version"
+        );
         assert_eq!(store.len(), 1);
     }
 
