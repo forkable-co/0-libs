@@ -150,14 +150,34 @@ impl<C> LiveStore<C> {
         self.lock().remove(&key);
     }
 
-    /// Evict sessions idle for at least `ttl`. Writes already persist (save-on-
-    /// write, owned by the app), so eviction is lossless. Returns how many were
-    /// removed.
+    /// Evict sessions idle for at least `ttl`, dropping them outright. Returns how
+    /// many were removed.
+    ///
+    /// Use this when a write is already durable the moment it returns (synchronous
+    /// save-on-write), so dropping a session loses nothing. If instead the app
+    /// flushes **behind** the write (a session can hold unsaved edits), use
+    /// [`idle`](Self::idle) and flush before removing.
     pub fn sweep(&self, ttl: Duration) -> usize {
         let mut map = self.lock();
         let before = map.len();
         map.retain(|_, s| s.last.elapsed() < ttl);
         before - map.len()
+    }
+
+    /// Handles for sessions idle for at least `ttl`, **without** removing them —
+    /// the flush-aware counterpart to [`sweep`](Self::sweep).
+    ///
+    /// An app with write-behind persistence (a session may hold edits not yet
+    /// saved) calls this, flushes each returned handle, then [`remove`](Self::remove)s
+    /// its key — so eviction stays lossless. Marking "used" is deliberately *not*
+    /// done here: reading the idle set must not keep a session alive, or an
+    /// idle-but-never-touched session would never be evicted.
+    pub fn idle(&self, ttl: Duration) -> Vec<(Key, Handle<C>)> {
+        let map = self.lock();
+        map.iter()
+            .filter(|(_, s)| s.last.elapsed() >= ttl)
+            .map(|(k, s)| (*k, s.handle.clone()))
+            .collect()
     }
 
     /// Number of live sessions (e.g. for a metrics gauge).
@@ -335,6 +355,24 @@ mod tests {
         // Everything is idle past zero.
         assert_eq!(store.sweep(Duration::from_secs(0)), 1);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn idle_reports_without_removing_and_respects_ttl() {
+        let store: LiveStore<String> = LiveStore::new();
+        let k = key();
+        store.get_or_insert(k, ctx("x"), 1);
+        // Nothing is idle past an hour yet.
+        assert!(store.idle(Duration::from_secs(3600)).is_empty());
+        // Everything is idle past zero — reported, but NOT removed (unlike sweep),
+        // so the caller can flush before removing.
+        let idle = store.idle(Duration::from_secs(0));
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].0, k);
+        assert_eq!(store.len(), 1, "idle() must not evict");
+        // And reporting idle must not mark the session used (or it would never age
+        // out): it is still idle on the next call.
+        assert_eq!(store.idle(Duration::from_secs(0)).len(), 1);
     }
 
     #[test]
