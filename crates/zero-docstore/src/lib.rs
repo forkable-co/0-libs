@@ -167,6 +167,15 @@ pub struct RenditionWrite<'a> {
     /// An opaque, app-defined id for *who* made this version (e.g. a user id),
     /// recorded in the version history. `None` when the app doesn't track it.
     pub actor: Option<Uuid>,
+    /// Whether this write is a **kept revision** (`true`) or a working-copy
+    /// **overwrite** (`false`). A kept revision is retained in the version history
+    /// forever and is never GC'd; an overwrite replaces the current bytes and the
+    /// previous *working-copy* blob is discarded, leaving history untouched. An
+    /// editor autosaves with `false` and keeps a revision (a "Save version"
+    /// action) with `true`, so frequent saves don't flood history; a file upload
+    /// store sets `true` per upload. (The initial version from
+    /// [`DocStore::insert_rendition_in`] is always kept as the baseline.)
+    pub retain: bool,
 }
 
 /// One entry in a rendition's version history: a past (or current) version with
