@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zero-tenant", "crates/zero-auth", "crates/zero-command", "crates/zero-http", "crates/zero-authz", "crates/zero-i18n", "crates/zero-llm", "crates/zero-live", "crates/zero-docstore"]
+members = ["crates/zero-tenant", "crates/zero-auth", "crates/zero-command", "crates/zero-http", "crates/zero-authz", "crates/zero-i18n", "crates/zero-llm", "crates/zero-live", "crates/zero-docstore", "crates/zero-secrets"]
 
 [workspace.package]
 edition = "2024"
@@ -28,6 +28,9 @@ opendal = { version = "0.60", default-features = false, features = ["executors-t
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde_json = "1"
 thiserror = "2"
+aws-lc-rs = "1.20"
+zeroize = "1.9"
+base64 = "0.22"
 
 [workspace.lints.clippy]
 # Shipped code must not panic (0-contrib / rust.md §1).

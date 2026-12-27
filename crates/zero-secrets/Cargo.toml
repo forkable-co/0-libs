@@ -1,0 +1,19 @@
+[package]
+name = "zero-secrets"
+description = "Envelope encryption for secrets at rest in the forkable-co 0 suite: per-secret data keys wrapped by a pluggable master key (env today, cloud KMS later)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "zero_secrets"
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs = { workspace = true }
+zeroize = { workspace = true }
+base64 = { workspace = true }
