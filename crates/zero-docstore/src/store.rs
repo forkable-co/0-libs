@@ -22,7 +22,8 @@ use zero_tenant::begin_tenant;
 
 use crate::blob::{BlobStore, PgBlobStore, blob_key};
 use crate::{
-    DocError, Document, DocumentId, Provenance, Rendition, RenditionBody, Result, Written,
+    DocError, Document, DocumentId, Provenance, Rendition, RenditionBody, RenditionWrite, Result,
+    Written,
 };
 
 /// A store for documents and their renditions: metadata in Postgres (RLS), bytes
@@ -44,6 +45,7 @@ fn row_to_rendition(r: &sqlx::postgres::PgRow) -> Rendition {
             produced_by: r.get("produced_by"),
             derived_from: r.get("derived_from"),
         },
+        meta: r.get("meta"),
         created_at: r.get("created_at"),
     }
 }
@@ -77,19 +79,23 @@ impl DocStore {
         Ok(id)
     }
 
-    /// Persist bytes for the `(document, format)` rendition under optimistic
-    /// concurrency. `expected` is the version the caller last saw; pass `0` to
-    /// create a rendition that must not already exist. On a version mismatch the
-    /// call makes no change to live metadata and returns [`Written::Conflict`].
+    /// Persist a [`RenditionWrite`] for the `(document, format)` rendition under
+    /// optimistic concurrency. `expected` is the version the caller last saw; pass
+    /// `0` to create a rendition that must not already exist. On a version mismatch
+    /// the call makes no change to live metadata and returns [`Written::Conflict`].
     pub async fn put_rendition(
         &self,
         tenant: Uuid,
         document: DocumentId,
-        format: &str,
-        bytes: &[u8],
-        provenance: &Provenance,
+        write: RenditionWrite<'_>,
         expected: i64,
     ) -> Result<Written> {
+        let RenditionWrite {
+            format,
+            bytes,
+            provenance,
+            meta,
+        } = write;
         // Current (id, version), read in a short transaction we then drop — no
         // connection is held across the blob write.
         let current: Option<(Uuid, i64)> = {
@@ -113,8 +119,8 @@ impl DocStore {
                 let mut tx = begin_tenant(&self.pool, tenant).await?;
                 let affected = sqlx::query(
                     "insert into renditions \
-                     (id, tenant_id, document_id, format, byte_len, version, produced_by, derived_from) \
-                     values ($1, $2, $3, $4, $5, 1, $6, $7) \
+                     (id, tenant_id, document_id, format, byte_len, version, produced_by, derived_from, meta) \
+                     values ($1, $2, $3, $4, $5, 1, $6, $7, $8) \
                      on conflict (document_id, format) do nothing",
                 )
                 .bind(rid)
@@ -124,6 +130,7 @@ impl DocStore {
                 .bind(byte_len)
                 .bind(&provenance.produced_by)
                 .bind(provenance.derived_from)
+                .bind(meta)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -143,12 +150,13 @@ impl DocStore {
                 let mut tx = begin_tenant(&self.pool, tenant).await?;
                 let affected = sqlx::query(
                     "update renditions set byte_len = $1, version = $2, produced_by = $3, \
-                     derived_from = $4 where document_id = $5 and format = $6 and version = $7",
+                     derived_from = $4, meta = $5 where document_id = $6 and format = $7 and version = $8",
                 )
                 .bind(byte_len)
                 .bind(next)
                 .bind(&provenance.produced_by)
                 .bind(provenance.derived_from)
+                .bind(meta)
                 .bind(document)
                 .bind(format)
                 .bind(v)
@@ -201,7 +209,7 @@ impl DocStore {
     ) -> Result<Option<Rendition>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let row = sqlx::query(
-            "select id, document_id, format, byte_len, version, produced_by, derived_from, \
+            "select id, document_id, format, byte_len, version, produced_by, derived_from, meta, \
              to_char(created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as created_at \
              from renditions where document_id = $1 and format = $2",
         )
@@ -233,6 +241,74 @@ impl DocStore {
             .collect())
     }
 
+    /// One document's metadata by id, or `None` if it does not exist in the
+    /// caller's tenant.
+    pub async fn document(&self, tenant: Uuid, id: DocumentId) -> Result<Option<Document>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(
+            "select id, title, \
+             to_char(created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as created_at \
+             from documents where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(row.map(|r| Document {
+            id: r.get("id"),
+            title: r.get("title"),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    /// Every document in the tenant paired with its rendition in `format` (if any),
+    /// newest document first — one query, so a listing that needs both the document
+    /// and (say) its `pdf` rendition's `meta`/size does not fan out to N round-trips.
+    pub async fn list_documents_with(
+        &self,
+        tenant: Uuid,
+        format: &str,
+    ) -> Result<Vec<(Document, Option<Rendition>)>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(
+            "select d.id as d_id, d.title as d_title, \
+             to_char(d.created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as d_created_at, \
+             r.id as r_id, r.format as r_format, r.byte_len as r_byte_len, r.version as r_version, \
+             r.produced_by as r_produced_by, r.derived_from as r_derived_from, r.meta as r_meta, \
+             to_char(r.created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as r_created_at \
+             from documents d left join renditions r on r.document_id = d.id and r.format = $1 \
+             order by d.created_at desc",
+        )
+        .bind(format)
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let document = Document {
+                    id: r.get("d_id"),
+                    title: r.get("d_title"),
+                    created_at: r.get("d_created_at"),
+                };
+                // The rendition columns are null only when the left join found no
+                // rendition in `format`; when `r_id` is present they are all set.
+                let rendition = r.get::<Option<Uuid>, _>("r_id").map(|id| Rendition {
+                    id,
+                    document: document.id,
+                    format: r.get("r_format"),
+                    byte_len: r.get("r_byte_len"),
+                    version: r.get("r_version"),
+                    provenance: Provenance {
+                        produced_by: r.get("r_produced_by"),
+                        derived_from: r.get("r_derived_from"),
+                    },
+                    meta: r.get("r_meta"),
+                    created_at: r.get("r_created_at"),
+                });
+                (document, rendition)
+            })
+            .collect())
+    }
+
     /// Every rendition of a document, oldest first (source before its derivations).
     pub async fn list_renditions(
         &self,
@@ -241,7 +317,7 @@ impl DocStore {
     ) -> Result<Vec<Rendition>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let rows = sqlx::query(
-            "select id, document_id, format, byte_len, version, produced_by, derived_from, \
+            "select id, document_id, format, byte_len, version, produced_by, derived_from, meta, \
              to_char(created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as created_at \
              from renditions where document_id = $1 order by created_at",
         )
@@ -329,19 +405,30 @@ mod tests {
         let tenant_a = Uuid::new_v4();
         let tenant_b = Uuid::new_v4();
 
-        // Round-trip: a document with a source PDF rendition.
+        // Round-trip: a document with a source PDF rendition carrying format
+        // metadata (a PDF's page_count) in `meta`.
         let doc = store.create_document(tenant_a, "Contract").await?;
         let w = store
             .put_rendition(
                 tenant_a,
                 doc,
-                "pdf",
-                b"%PDF-1.7 source",
-                &Provenance::source(),
+                RenditionWrite {
+                    format: "pdf",
+                    bytes: b"%PDF-1.7 source",
+                    provenance: &Provenance::source(),
+                    meta: &serde_json::json!({ "page_count": 3 }),
+                },
                 0,
             )
             .await?;
         assert_eq!(w, Written::Ok(1), "source rendition created at v1");
+
+        // document() fetches the document metadata by id.
+        let got = store
+            .document(tenant_a, doc)
+            .await?
+            .expect("document exists");
+        assert_eq!(got.title, "Contract");
 
         let body = store
             .read_rendition(tenant_a, doc, "pdf")
@@ -352,6 +439,7 @@ mod tests {
             "bytes round-trip through the blob store"
         );
         assert_eq!(body.rendition.version, 1);
+        assert_eq!(body.rendition.meta["page_count"], 3, "meta round-trips");
         assert!(
             body.rendition.provenance.produced_by.is_none(),
             "source has no producer"
@@ -363,9 +451,12 @@ mod tests {
             .put_rendition(
                 tenant_a,
                 doc,
-                "pdf/signed",
-                b"%PDF-1.7 signed",
-                &Provenance::derived("pdf.sign", source_id),
+                RenditionWrite {
+                    format: "pdf/signed",
+                    bytes: b"%PDF-1.7 signed",
+                    provenance: &Provenance::derived("pdf.sign", source_id),
+                    meta: &serde_json::json!({}),
+                },
                 0,
             )
             .await?;
@@ -384,7 +475,17 @@ mod tests {
 
         // Optimistic concurrency: a stale expected version is a no-op Conflict.
         let conflict = store
-            .put_rendition(tenant_a, doc, "pdf", b"stale", &Provenance::source(), 99)
+            .put_rendition(
+                tenant_a,
+                doc,
+                RenditionWrite {
+                    format: "pdf",
+                    bytes: b"stale",
+                    provenance: &Provenance::source(),
+                    meta: &serde_json::json!({}),
+                },
+                99,
+            )
             .await?;
         assert_eq!(
             conflict,
@@ -405,9 +506,12 @@ mod tests {
             .put_rendition(
                 tenant_a,
                 doc,
-                "pdf",
-                b"%PDF-1.7 v2",
-                &Provenance::source(),
+                RenditionWrite {
+                    format: "pdf",
+                    bytes: b"%PDF-1.7 v2",
+                    provenance: &Provenance::source(),
+                    meta: &serde_json::json!({ "page_count": 5 }),
+                },
                 1,
             )
             .await?;
@@ -420,6 +524,19 @@ mod tests {
             v2.bytes, b"%PDF-1.7 v2",
             "versioned key serves the new body"
         );
+        assert_eq!(
+            v2.rendition.meta["page_count"], 5,
+            "an update replaces meta too"
+        );
+
+        // list_documents_with joins each document to its pdf rendition in one go.
+        let listed = store.list_documents_with(tenant_a, "pdf").await?;
+        assert_eq!(listed.len(), 1, "one document for tenant A");
+        let (ldoc, lpdf) = &listed[0];
+        assert_eq!(ldoc.title, "Contract");
+        let lpdf = lpdf.as_ref().expect("has a pdf rendition");
+        assert_eq!(lpdf.version, 2);
+        assert_eq!(lpdf.meta["page_count"], 5, "joined rendition carries meta");
 
         // Blob-table RLS: tenant B cannot read tenant A's blob even by its exact key.
         let a_key = blob_key(tenant_a, source_id, 2);

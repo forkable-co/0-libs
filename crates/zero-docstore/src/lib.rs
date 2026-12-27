@@ -116,6 +116,11 @@ pub struct Rendition {
     pub version: i64,
     /// Lineage: how this rendition came to be.
     pub provenance: Provenance,
+    /// Format-specific metadata the producing app attaches, as JSON — e.g. a PDF's
+    /// `page_count`, a document's word count, a workbook's sheet count. Opaque to
+    /// the store; `{}` when none. One generic facility so apps need no bespoke
+    /// side-tables for their per-format metadata.
+    pub meta: serde_json::Value,
     /// `created_at` rendered as `YYYY-MM-DD HH:MM:SS` (UTC).
     pub created_at: String,
 }
@@ -125,6 +130,21 @@ pub struct Rendition {
 pub struct RenditionBody {
     pub rendition: Rendition,
     pub bytes: Vec<u8>,
+}
+
+/// The body to persist for a `(document, format)` rendition: its bytes plus the
+/// lineage and format metadata to record. Bundled so [`DocStore::put_rendition`]
+/// stays a small call rather than a long positional argument list.
+pub struct RenditionWrite<'a> {
+    /// The gateway format id (`pdf`, `docx`, `pdf/signed`, …).
+    pub format: &'a str,
+    /// The rendition body.
+    pub bytes: &'a [u8],
+    /// Lineage for this rendition.
+    pub provenance: &'a Provenance,
+    /// Format-specific metadata as JSON (e.g. `{"page_count": 3}`); `&Value::Null`
+    /// or an empty object for none.
+    pub meta: &'a serde_json::Value,
 }
 
 /// Outcome of a guarded [`DocStore::put_rendition`].
@@ -186,6 +206,7 @@ create table if not exists renditions (
     version       bigint not null default 1,
     produced_by   text,
     derived_from  uuid references renditions(id) on delete set null,
+    meta          jsonb not null default '{}',
     created_at    timestamptz not null default now(),
     unique (document_id, format)
 );
