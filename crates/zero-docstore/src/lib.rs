@@ -164,6 +164,34 @@ pub struct RenditionWrite<'a> {
     /// Format-specific metadata as JSON (e.g. `{"page_count": 3}`); `&Value::Null`
     /// or an empty object for none.
     pub meta: &'a serde_json::Value,
+    /// An opaque, app-defined id for *who* made this version (e.g. a user id),
+    /// recorded in the version history. `None` when the app doesn't track it.
+    pub actor: Option<Uuid>,
+    /// Whether this write is a **kept revision** (`true`) or a working-copy
+    /// **overwrite** (`false`). A kept revision is retained in the version history
+    /// forever and is never GC'd; an overwrite replaces the current bytes and the
+    /// previous *working-copy* blob is discarded, leaving history untouched. An
+    /// editor autosaves with `false` and keeps a revision (a "Save version"
+    /// action) with `true`, so frequent saves don't flood history; a file upload
+    /// store sets `true` per upload. (The initial version from
+    /// [`DocStore::insert_rendition_in`] is always kept as the baseline.)
+    pub retain: bool,
+}
+
+/// One entry in a rendition's version history: a past (or current) version with
+/// its size, lineage, who wrote it and when. Bytes for version `v` are fetched
+/// with [`DocStore::read_version`]. Versions are retained — a new version never
+/// overwrites an old one's bytes — so an app can show history and restore.
+#[derive(Debug, Clone)]
+pub struct Version {
+    pub version: i64,
+    pub byte_len: i64,
+    /// The capability that produced this version, if any.
+    pub produced_by: Option<String>,
+    /// The app-defined actor (e.g. user id) that wrote this version, if tracked.
+    pub actor: Option<Uuid>,
+    /// When this version was written, `YYYY-MM-DD HH:MM:SS` (UTC).
+    pub created_at: String,
 }
 
 /// Outcome of a guarded [`DocStore::put_rendition`].
@@ -261,6 +289,26 @@ do $$ begin
 end $$;
 create index if not exists renditions_document on renditions (document_id);
 
+create table if not exists rendition_versions (
+    rendition_id uuid not null references renditions(id) on delete cascade,
+    tenant_id    uuid not null,
+    version      bigint not null,
+    byte_len     bigint not null,
+    produced_by  text,
+    actor        uuid,
+    meta         jsonb not null default '{}',
+    created_at   timestamptz not null default now(),
+    primary key (rendition_id, version)
+);
+alter table rendition_versions enable row level security;
+alter table rendition_versions force row level security;
+do $$ begin
+    if not exists (select 1 from pg_policies where tablename = 'rendition_versions' and policyname = 'rendition_versions_tenant') then
+        create policy rendition_versions_tenant on rendition_versions
+            using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+    end if;
+end $$;
+
 create table if not exists blobs (
     key        text primary key,
     tenant_id  uuid not null,
@@ -297,7 +345,13 @@ mod tests {
     // RLS and keys its policy on `app.tenant_id`.
     #[test]
     fn migration_forces_rls_on_every_table() {
-        for table in ["folders", "documents", "renditions", "blobs"] {
+        for table in [
+            "folders",
+            "documents",
+            "renditions",
+            "rendition_versions",
+            "blobs",
+        ] {
             assert!(
                 MIGRATION_SQL.contains(&format!("alter table {table} force row level security")),
                 "{table} must force RLS"
@@ -307,7 +361,7 @@ mod tests {
             MIGRATION_SQL
                 .matches("current_setting('app.tenant_id', true)")
                 .count(),
-            4,
+            5,
             "each table's policy keys on app.tenant_id"
         );
     }

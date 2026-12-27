@@ -23,7 +23,7 @@ use zero_tenant::begin_tenant;
 use crate::blob::{BlobStore, PgBlobStore, blob_key};
 use crate::{
     DocError, Document, DocumentId, Folder, FolderId, Provenance, Rendition, RenditionBody,
-    RenditionId, RenditionWrite, Result, Written,
+    RenditionId, RenditionWrite, Result, Version, Written,
 };
 
 /// A store for documents and their renditions: metadata in Postgres (RLS), bytes
@@ -48,6 +48,41 @@ fn row_to_rendition(r: &sqlx::postgres::PgRow) -> Rendition {
         meta: r.get("meta"),
         created_at: r.get("created_at"),
     }
+}
+
+/// The fields of one version-history row (the `(rendition, tenant)` identity is
+/// passed separately to [`record_version`]).
+struct VersionRow<'a> {
+    version: i64,
+    byte_len: i64,
+    produced_by: &'a Option<String>,
+    actor: Option<Uuid>,
+    meta: &'a serde_json::Value,
+}
+
+/// Append a row to a rendition's retained version history. Called on every write
+/// (create and each update) within the writing transaction.
+async fn record_version(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    rendition: Uuid,
+    row: VersionRow<'_>,
+) -> Result<()> {
+    sqlx::query(
+        "insert into rendition_versions \
+         (rendition_id, tenant_id, version, byte_len, produced_by, actor, meta) \
+         values ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(rendition)
+    .bind(tenant)
+    .bind(row.version)
+    .bind(row.byte_len)
+    .bind(row.produced_by)
+    .bind(row.actor)
+    .bind(row.meta)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 impl DocStore {
@@ -114,13 +149,18 @@ impl DocStore {
         document: DocumentId,
         write: RenditionWrite<'_>,
     ) -> Result<RenditionId> {
+        // The first version is always kept as the baseline, so `retain` is not
+        // consulted here.
         let RenditionWrite {
             format,
             bytes,
             provenance,
             meta,
+            actor,
+            retain: _,
         } = write;
         let rid = Uuid::new_v4();
+        let byte_len = bytes.len() as i64;
         self.blobs
             .put(tenant, &blob_key(tenant, rid, 1), bytes)
             .await?;
@@ -133,11 +173,24 @@ impl DocStore {
         .bind(tenant)
         .bind(document)
         .bind(format)
-        .bind(bytes.len() as i64)
+        .bind(byte_len)
         .bind(&provenance.produced_by)
         .bind(provenance.derived_from)
         .bind(meta)
         .execute(&mut **tx)
+        .await?;
+        record_version(
+            tx,
+            tenant,
+            rid,
+            VersionRow {
+                version: 1,
+                byte_len,
+                produced_by: &provenance.produced_by,
+                actor,
+                meta,
+            },
+        )
         .await?;
         Ok(rid)
     }
@@ -158,6 +211,8 @@ impl DocStore {
             bytes,
             provenance,
             meta,
+            actor,
+            retain,
         } = write;
         // Current (id, version), read in a short transaction we then drop — no
         // connection is held across the blob write.
@@ -202,6 +257,19 @@ impl DocStore {
                     // now; our blob is an orphan at an id no metadata references.
                     return Ok(Written::Conflict);
                 }
+                record_version(
+                    &mut tx,
+                    tenant,
+                    rid,
+                    VersionRow {
+                        version: 1,
+                        byte_len,
+                        produced_by: &provenance.produced_by,
+                        actor,
+                        meta,
+                    },
+                )
+                .await?;
                 tx.commit().await?;
                 Ok(Written::Ok(1))
             }
@@ -231,10 +299,37 @@ impl DocStore {
                     // new-version blob is an orphan, the previous one is untouched.
                     return Ok(Written::Conflict);
                 }
+                // Keep this version in history only when asked (a deliberate
+                // revision); an autosave/overwrite leaves history untouched.
+                if retain {
+                    record_version(
+                        &mut tx,
+                        tenant,
+                        rid,
+                        VersionRow {
+                            version: next,
+                            byte_len,
+                            produced_by: &provenance.produced_by,
+                            actor,
+                            meta,
+                        },
+                    )
+                    .await?;
+                }
+                // Was the version we just superseded a kept revision? If not, it is
+                // working-copy churn to discard; if so, its bytes stay in history.
+                let prev_kept: Option<i32> = sqlx::query_scalar(
+                    "select 1 from rendition_versions where rendition_id = $1 and version = $2",
+                )
+                .bind(rid)
+                .bind(v)
+                .fetch_optional(&mut *tx)
+                .await?;
                 tx.commit().await?;
-                // Best-effort GC of the now-superseded blob (orphan sweeping is
-                // future work; a failure here only leaves dead bytes).
-                let _ = self.blobs.delete(tenant, &blob_key(tenant, rid, v)).await;
+                if prev_kept.is_none() {
+                    // Best-effort GC of the superseded working-copy blob.
+                    let _ = self.blobs.delete(tenant, &blob_key(tenant, rid, v)).await;
+                }
                 Ok(Written::Ok(next))
             }
             _ => Ok(Written::Conflict),
@@ -259,6 +354,76 @@ impl DocStore {
             None => Err(DocError::Blob(format!(
                 "rendition {} metadata exists but its blob {key} is missing",
                 rendition.id
+            ))),
+        }
+    }
+
+    /// The version history of the `(document, format)` rendition, newest first:
+    /// every version ever written, with its size, lineage, actor and timestamp.
+    /// Empty if the rendition does not exist in the tenant.
+    pub async fn list_versions(
+        &self,
+        tenant: Uuid,
+        document: DocumentId,
+        format: &str,
+    ) -> Result<Vec<Version>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(
+            "select rv.version, rv.byte_len, rv.produced_by, rv.actor, \
+             to_char(rv.created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as created_at \
+             from rendition_versions rv join renditions r on r.id = rv.rendition_id \
+             where r.document_id = $1 and r.format = $2 order by rv.version desc",
+        )
+        .bind(document)
+        .bind(format)
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Version {
+                version: r.get("version"),
+                byte_len: r.get("byte_len"),
+                produced_by: r.get("produced_by"),
+                actor: r.get("actor"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    /// The bytes of a specific past (or current) `version` of the
+    /// `(document, format)` rendition, or `None` if that version does not exist in
+    /// the tenant. An app composes "restore" by reading an old version and writing
+    /// it back with [`DocStore::put_rendition`].
+    pub async fn read_version(
+        &self,
+        tenant: Uuid,
+        document: DocumentId,
+        format: &str,
+        version: i64,
+    ) -> Result<Option<Vec<u8>>> {
+        // Resolve the rendition id and confirm the version exists (RLS-scoped),
+        // then fetch that version's immutable blob.
+        let rid: Option<Uuid> = {
+            let mut tx = begin_tenant(&self.pool, tenant).await?;
+            sqlx::query_scalar(
+                "select r.id from rendition_versions rv join renditions r on r.id = rv.rendition_id \
+                 where r.document_id = $1 and r.format = $2 and rv.version = $3",
+            )
+            .bind(document)
+            .bind(format)
+            .bind(version)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+        let rid = match rid {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let key = blob_key(tenant, rid, version);
+        match self.blobs.get(tenant, &key).await? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => Err(DocError::Blob(format!(
+                "version {version} of rendition {rid} is recorded but its blob {key} is missing"
             ))),
         }
     }
@@ -394,13 +559,19 @@ impl DocStore {
     /// a document was deleted (`false` if it did not exist in the tenant). Blob
     /// deletion is best-effort; a failure leaves dead bytes, never a dangling row.
     pub async fn delete_document(&self, tenant: Uuid, document: DocumentId) -> Result<bool> {
-        // Collect the blob keys before the rows go away.
+        // Collect every blob key before the rows go away: the kept revisions plus
+        // the current working-copy version (which may not be a kept revision).
         let keys: Vec<(Uuid, i64)> = {
             let mut tx = begin_tenant(&self.pool, tenant).await?;
-            sqlx::query_as("select id, version from renditions where document_id = $1")
-                .bind(document)
-                .fetch_all(&mut *tx)
-                .await?
+            sqlx::query_as(
+                "select rv.rendition_id, rv.version from rendition_versions rv \
+                 join renditions r on r.id = rv.rendition_id where r.document_id = $1 \
+                 union \
+                 select id, version from renditions where document_id = $1",
+            )
+            .bind(document)
+            .fetch_all(&mut *tx)
+            .await?
         };
 
         let affected = {
@@ -627,6 +798,8 @@ mod tests {
                     bytes: b"%PDF-1.7 source",
                     provenance: &Provenance::source(),
                     meta: &serde_json::json!({ "page_count": 3 }),
+                    actor: None,
+                    retain: false,
                 },
                 0,
             )
@@ -666,6 +839,8 @@ mod tests {
                     bytes: b"%PDF-1.7 signed",
                     provenance: &Provenance::derived("pdf.sign", source_id),
                     meta: &serde_json::json!({}),
+                    actor: None,
+                    retain: false,
                 },
                 0,
             )
@@ -693,6 +868,8 @@ mod tests {
                     bytes: b"stale",
                     provenance: &Provenance::source(),
                     meta: &serde_json::json!({}),
+                    actor: None,
+                    retain: false,
                 },
                 99,
             )
@@ -721,6 +898,8 @@ mod tests {
                     bytes: b"%PDF-1.7 v2",
                     provenance: &Provenance::source(),
                     meta: &serde_json::json!({ "page_count": 5 }),
+                    actor: None,
+                    retain: false,
                 },
                 1,
             )
@@ -841,6 +1020,8 @@ mod tests {
                         bytes: b"%PDF draft",
                         provenance: &Provenance::source(),
                         meta: &serde_json::json!({}),
+                        actor: None,
+                        retain: false,
                     },
                 )
                 .await?;
@@ -865,6 +1046,8 @@ mod tests {
                         bytes: b"%PDF final",
                         provenance: &Provenance::source(),
                         meta: &serde_json::json!({ "page_count": 1 }),
+                        actor: None,
+                        retain: false,
                     },
                 )
                 .await?;
@@ -957,6 +1140,165 @@ mod tests {
         let root_docs = store.list_documents_in_folder(tenant, None).await?;
         assert_eq!(root_docs.len(), 1, "the document survived, now at the root");
         assert_eq!(root_docs[0].id, doc);
+        Ok(())
+    }
+
+    // Updating a rendition retains prior versions: every version is listed (with
+    // its actor), each version's bytes stay readable, and the current read returns
+    // the latest — nothing is overwritten.
+    #[tokio::test]
+    #[ignore = "needs Postgres at DATABASE_URL, NOSUPERUSER role; run with --test-threads=1 (shared DB)"]
+    async fn versions_are_retained_and_readable() -> TestResult {
+        let pool = match test_pool().await? {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        let store = DocStore::with_pg_blobs(pool.clone());
+        let tenant = Uuid::new_v4();
+        let alice = Uuid::new_v4();
+
+        let doc = store.create_document(tenant, "Policy").await?;
+        // v1 (by alice).
+        assert_eq!(
+            store
+                .put_rendition(
+                    tenant,
+                    doc,
+                    RenditionWrite {
+                        format: "pdf",
+                        bytes: b"v1",
+                        provenance: &Provenance::source(),
+                        meta: &serde_json::json!({}),
+                        actor: Some(alice),
+                        retain: true,
+                    },
+                    0,
+                )
+                .await?,
+            Written::Ok(1)
+        );
+        // v2, v3.
+        assert_eq!(
+            store
+                .put_rendition(
+                    tenant,
+                    doc,
+                    RenditionWrite {
+                        format: "pdf",
+                        bytes: b"v2",
+                        provenance: &Provenance::source(),
+                        meta: &serde_json::json!({}),
+                        actor: Some(alice),
+                        retain: true,
+                    },
+                    1,
+                )
+                .await?,
+            Written::Ok(2)
+        );
+        assert_eq!(
+            store
+                .put_rendition(
+                    tenant,
+                    doc,
+                    RenditionWrite {
+                        format: "pdf",
+                        bytes: b"v3",
+                        provenance: &Provenance::source(),
+                        meta: &serde_json::json!({}),
+                        actor: Some(alice),
+                        retain: true,
+                    },
+                    2,
+                )
+                .await?,
+            Written::Ok(3)
+        );
+
+        // History lists all three, newest first, with the actor recorded.
+        let versions = store.list_versions(tenant, doc, "pdf").await?;
+        assert_eq!(
+            versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+            vec![3, 2, 1],
+            "all versions retained, newest first"
+        );
+        assert_eq!(versions[0].actor, Some(alice), "actor recorded");
+
+        // Each prior version's bytes are still readable; the current read is latest.
+        assert_eq!(
+            store.read_version(tenant, doc, "pdf", 1).await?.as_deref(),
+            Some(b"v1".as_ref())
+        );
+        assert_eq!(
+            store.read_version(tenant, doc, "pdf", 2).await?.as_deref(),
+            Some(b"v2".as_ref())
+        );
+        assert_eq!(
+            store.read_version(tenant, doc, "pdf", 3).await?.as_deref(),
+            Some(b"v3".as_ref())
+        );
+        assert!(
+            store.read_version(tenant, doc, "pdf", 99).await?.is_none(),
+            "no such version"
+        );
+        let current = store
+            .read_rendition(tenant, doc, "pdf")
+            .await?
+            .expect("current");
+        assert_eq!(current.bytes, b"v3", "current read is the latest version");
+        Ok(())
+    }
+
+    // Working-copy writes (retain = false) do NOT accumulate history: many autosaves
+    // leave history at just the baseline, while the current read tracks the latest —
+    // so an editor's autosave can't flood the store with near-identical versions.
+    #[tokio::test]
+    #[ignore = "needs Postgres at DATABASE_URL, NOSUPERUSER role; run with --test-threads=1 (shared DB)"]
+    async fn autosave_does_not_accumulate_history() -> TestResult {
+        let pool = match test_pool().await? {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        let store = DocStore::with_pg_blobs(pool.clone());
+        let tenant = Uuid::new_v4();
+        let doc = store.create_document(tenant, "Draft").await?;
+
+        // Baseline create, then five autosaves (retain = false). `expected` is the
+        // version each write is based on: 0 to create, then 1, 2, 3, ….
+        let bodies: [&[u8]; 6] = [b"a", b"ab", b"abc", b"abcd", b"abcde", b"abcdef"];
+        for (i, body) in bodies.into_iter().enumerate() {
+            let expected = i as i64;
+            let written = store
+                .put_rendition(
+                    tenant,
+                    doc,
+                    RenditionWrite {
+                        format: "txt",
+                        bytes: body,
+                        provenance: &Provenance::source(),
+                        meta: &serde_json::json!({}),
+                        actor: None,
+                        retain: false,
+                    },
+                    expected,
+                )
+                .await?;
+            assert_eq!(written, Written::Ok(expected + 1));
+        }
+
+        // History holds only the baseline — not six versions.
+        let versions = store.list_versions(tenant, doc, "txt").await?;
+        assert_eq!(versions.len(), 1, "autosaves did not accumulate history");
+        assert_eq!(versions[0].version, 1, "only the baseline is kept");
+        // The current read is the latest autosave.
+        let current = store
+            .read_rendition(tenant, doc, "txt")
+            .await?
+            .expect("current");
+        assert_eq!(
+            current.bytes, b"abcdef",
+            "current tracks the latest autosave"
+        );
         Ok(())
     }
 }
