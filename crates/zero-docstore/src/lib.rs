@@ -28,16 +28,31 @@
 //!   today — the store enforces only tenancy. Keeping authz above the store is
 //!   what lets the same document be reached from any app's surface.
 //!
-//! # Bytes: inline today, a blob seam next
+//! # Two planes: metadata and bytes
 //!
-//! v0 stores rendition bytes **inline** (a `bytea` column), preserving pdf0's
-//! turnkey Postgres behaviour. The external blob seam — a `BlobStore` over
-//! Apache OpenDAL (S3 / WebDAV / filesystem), per the design doc — is the next
-//! slice; it moves bytes out while the metadata plane above stays the security
-//! boundary. This module says so plainly rather than shipping an unused trait.
+//! Rendition **metadata** (identity, format, version, lineage) lives in Postgres
+//! under RLS — the security boundary. Rendition **bytes** go through a
+//! [`BlobStore`] seam, addressed by an opaque, tenant-namespaced, **versioned**
+//! key `tenant/rendition/version`. Because a key is only learnable by first
+//! reading an RLS-scoped metadata row, the metadata plane gates the blob plane.
+//!
+//! Keys are **immutable**: a new version writes a new blob rather than
+//! overwriting, so the metadata row (its `version`, committed under optimistic
+//! concurrency) is the single source of truth — a write that loses the version
+//! race leaves no live metadata pointing at its blob, and the previous blob is
+//! untouched. This keeps writes consistent even when the blob store is *not*
+//! transactional with Postgres (e.g. S3), at the cost of superseded blobs that a
+//! best-effort delete clears (orphan sweeping is future work).
+//!
+//! [`PgBlobStore`] is the turnkey default (bytes in an RLS `blobs` table, so the
+//! core crate needs no object-store dependency and tenant data stays under RLS
+//! per `security.md`). An Apache OpenDAL-backed [`BlobStore`] (S3 / WebDAV / fs)
+//! is the immediate follow-up slice — a second implementation of this same seam.
 
+mod blob;
 mod store;
 
+pub use blob::{BlobStore, PgBlobStore};
 pub use store::DocStore;
 
 use uuid::Uuid;
@@ -128,6 +143,11 @@ pub enum DocError {
     /// A database error from the underlying store.
     #[error("docstore database error: {0}")]
     Db(#[from] sqlx::Error),
+    /// An error from the [`BlobStore`] backing rendition bytes (e.g. an object
+    /// store). Carries the backend's message; the variant lets a non-Postgres
+    /// blob store report failures through this crate's one error type.
+    #[error("docstore blob store error: {0}")]
+    Blob(String),
 }
 
 /// Result alias for this crate.
@@ -161,7 +181,6 @@ create table if not exists renditions (
     tenant_id     uuid not null,
     document_id   uuid not null references documents(id) on delete cascade,
     format        text not null,
-    bytes         bytea not null,
     byte_len      bigint not null,
     version       bigint not null default 1,
     produced_by   text,
@@ -178,6 +197,20 @@ do $$ begin
     end if;
 end $$;
 create index if not exists renditions_document on renditions (document_id);
+
+create table if not exists blobs (
+    key        text primary key,
+    tenant_id  uuid not null,
+    bytes      bytea not null
+);
+alter table blobs enable row level security;
+alter table blobs force row level security;
+do $$ begin
+    if not exists (select 1 from pg_policies where tablename = 'blobs' and policyname = 'blobs_tenant') then
+        create policy blobs_tenant on blobs
+            using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+    end if;
+end $$;
 ";
 
 #[cfg(test)]
@@ -201,7 +234,7 @@ mod tests {
     // RLS and key their policy on `app.tenant_id`.
     #[test]
     fn migration_forces_rls_on_every_table() {
-        for table in ["documents", "renditions"] {
+        for table in ["documents", "renditions", "blobs"] {
             assert!(
                 MIGRATION_SQL.contains(&format!("alter table {table} force row level security")),
                 "{table} must force RLS"
@@ -211,7 +244,7 @@ mod tests {
             MIGRATION_SQL
                 .matches("current_setting('app.tenant_id', true)")
                 .count(),
-            2,
+            3,
             "each table's policy keys on app.tenant_id"
         );
     }

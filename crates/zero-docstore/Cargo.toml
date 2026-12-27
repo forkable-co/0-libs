@@ -17,6 +17,7 @@ workspace = true
 sqlx = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
+async-trait = { workspace = true }
 zero-tenant = { path = "../zero-tenant" }
 
 [dev-dependencies]
