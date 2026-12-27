@@ -1,29 +1,37 @@
-//! The [`DocStore`] facade: document + rendition operations, each run inside a
-//! tenant-scoped transaction so Row-Level Security applies to every statement.
+//! The [`DocStore`] facade: document + rendition operations. Metadata runs inside
+//! a tenant-scoped transaction so Row-Level Security applies to every statement;
+//! rendition bytes go through a [`BlobStore`](crate::BlobStore).
 //!
 //! Methods take `tenant: Uuid` and open their own [`zero_tenant::begin_tenant`]
-//! transaction, mirroring pdf0's current `DocumentStore` so an app's migration is
+//! transactions, mirroring pdf0's current `DocumentStore` so an app's migration is
 //! a near-mechanical swap. Authorization (may this user touch this document?) is
 //! the caller's `zero-authz` check, above this store.
+//!
+//! No metadata transaction is held open across a blob call, so the store needs
+//! only one pooled connection at a time. A write is **blob-first**: bytes land at
+//! a fresh versioned key, then the metadata insert/update is guarded on the
+//! version; if that guard loses the race it returns [`Written::Conflict`] with no
+//! live metadata pointing at the just-written blob (a harmless orphan), and the
+//! previous blob untouched.
+
+use std::sync::Arc;
 
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 use zero_tenant::begin_tenant;
 
-use crate::{Document, DocumentId, Provenance, Rendition, RenditionBody, Result, Written};
+use crate::blob::{BlobStore, PgBlobStore, blob_key};
+use crate::{
+    DocError, Document, DocumentId, Provenance, Rendition, RenditionBody, Result, Written,
+};
 
-/// A store for documents and their renditions, backed by Postgres. Bytes are
-/// stored inline today (see the crate docs); the external blob seam is the next
-/// slice. Cheap to clone (wraps a [`PgPool`]).
+/// A store for documents and their renditions: metadata in Postgres (RLS), bytes
+/// behind a [`BlobStore`]. Cheap to clone.
 #[derive(Clone)]
 pub struct DocStore {
     pool: PgPool,
+    blobs: Arc<dyn BlobStore>,
 }
-
-// A rendition's metadata columns, bytes aside. `created_at` is rendered to a
-// fixed `YYYY-MM-DD HH:MM:SS` string in UTC so dates read back explicitly rather
-// than through a timezone-shifted timestamp (`time.md`). Inlined as literal SQL
-// in each query (sqlx wants `&'static str`); no value is ever formatted in.
 
 fn row_to_rendition(r: &sqlx::postgres::PgRow) -> Rendition {
     Rendition {
@@ -41,10 +49,17 @@ fn row_to_rendition(r: &sqlx::postgres::PgRow) -> Rendition {
 }
 
 impl DocStore {
-    /// Wrap a pool. The pool must connect as a `NOSUPERUSER` role so RLS is never
-    /// bypassed (`security.md`).
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    /// Wrap a metadata pool and a blob store. The pool must connect as a
+    /// `NOSUPERUSER` role so RLS is never bypassed (`security.md`).
+    pub fn new(pool: PgPool, blobs: Arc<dyn BlobStore>) -> Self {
+        Self { pool, blobs }
+    }
+
+    /// The turnkey configuration: metadata and bytes in the same Postgres, bytes
+    /// via [`PgBlobStore`].
+    pub fn with_pg_blobs(pool: PgPool) -> Self {
+        let blobs = Arc::new(PgBlobStore::new(pool.clone()));
+        Self::new(pool, blobs)
     }
 
     /// Create an empty document owned by `tenant`; returns its id. Renditions are
@@ -65,7 +80,7 @@ impl DocStore {
     /// Persist bytes for the `(document, format)` rendition under optimistic
     /// concurrency. `expected` is the version the caller last saw; pass `0` to
     /// create a rendition that must not already exist. On a version mismatch the
-    /// call makes no change and returns [`Written::Conflict`].
+    /// call makes no change to live metadata and returns [`Written::Conflict`].
     pub async fn put_rendition(
         &self,
         tenant: Uuid,
@@ -75,58 +90,84 @@ impl DocStore {
         provenance: &Provenance,
         expected: i64,
     ) -> Result<Written> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let current: Option<i64> = sqlx::query_scalar(
-            "select version from renditions where document_id = $1 and format = $2",
-        )
-        .bind(document)
-        .bind(format)
-        .fetch_optional(&mut *tx)
-        .await?;
+        // Current (id, version), read in a short transaction we then drop — no
+        // connection is held across the blob write.
+        let current: Option<(Uuid, i64)> = {
+            let mut tx = begin_tenant(&self.pool, tenant).await?;
+            sqlx::query_as(
+                "select id, version from renditions where document_id = $1 and format = $2",
+            )
+            .bind(document)
+            .bind(format)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
 
         let byte_len = bytes.len() as i64;
-        let written = match current {
+        match current {
             None if expected == 0 => {
-                sqlx::query(
+                let rid = Uuid::new_v4();
+                self.blobs
+                    .put(tenant, &blob_key(tenant, rid, 1), bytes)
+                    .await?;
+                let mut tx = begin_tenant(&self.pool, tenant).await?;
+                let affected = sqlx::query(
                     "insert into renditions \
-                     (tenant_id, document_id, format, bytes, byte_len, version, produced_by, derived_from) \
-                     values ($1, $2, $3, $4, $5, 1, $6, $7)",
+                     (id, tenant_id, document_id, format, byte_len, version, produced_by, derived_from) \
+                     values ($1, $2, $3, $4, $5, 1, $6, $7) \
+                     on conflict (document_id, format) do nothing",
                 )
+                .bind(rid)
                 .bind(tenant)
                 .bind(document)
                 .bind(format)
-                .bind(bytes)
                 .bind(byte_len)
                 .bind(&provenance.produced_by)
                 .bind(provenance.derived_from)
                 .execute(&mut *tx)
-                .await?;
-                Written::Ok(1)
+                .await?
+                .rows_affected();
+                if affected == 0 {
+                    // Another writer created this rendition between our read and
+                    // now; our blob is an orphan at an id no metadata references.
+                    return Ok(Written::Conflict);
+                }
+                tx.commit().await?;
+                Ok(Written::Ok(1))
             }
-            Some(v) if v == expected => {
+            Some((rid, v)) if v == expected => {
                 let next = v + 1;
-                sqlx::query(
-                    "update renditions set bytes = $1, byte_len = $2, version = $3, \
-                     produced_by = $4, derived_from = $5 where document_id = $6 and format = $7",
+                self.blobs
+                    .put(tenant, &blob_key(tenant, rid, next), bytes)
+                    .await?;
+                let mut tx = begin_tenant(&self.pool, tenant).await?;
+                let affected = sqlx::query(
+                    "update renditions set byte_len = $1, version = $2, produced_by = $3, \
+                     derived_from = $4 where document_id = $5 and format = $6 and version = $7",
                 )
-                .bind(bytes)
                 .bind(byte_len)
                 .bind(next)
                 .bind(&provenance.produced_by)
                 .bind(provenance.derived_from)
                 .bind(document)
                 .bind(format)
+                .bind(v)
                 .execute(&mut *tx)
-                .await?;
-                Written::Ok(next)
+                .await?
+                .rows_affected();
+                if affected == 0 {
+                    // Lost the version race since our read; nothing committed, the
+                    // new-version blob is an orphan, the previous one is untouched.
+                    return Ok(Written::Conflict);
+                }
+                tx.commit().await?;
+                // Best-effort GC of the now-superseded blob (orphan sweeping is
+                // future work; a failure here only leaves dead bytes).
+                let _ = self.blobs.delete(tenant, &blob_key(tenant, rid, v)).await;
+                Ok(Written::Ok(next))
             }
-            _ => Written::Conflict,
-        };
-
-        if matches!(written, Written::Ok(_)) {
-            tx.commit().await?;
+            _ => Ok(Written::Conflict),
         }
-        Ok(written)
     }
 
     /// A rendition's metadata and bytes, or `None` if the `(document, format)`
@@ -137,20 +178,18 @@ impl DocStore {
         document: DocumentId,
         format: &str,
     ) -> Result<Option<RenditionBody>> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let row = sqlx::query(
-            "select id, document_id, format, byte_len, version, produced_by, derived_from, \
-             to_char(created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as created_at, bytes \
-             from renditions where document_id = $1 and format = $2",
-        )
-        .bind(document)
-        .bind(format)
-        .fetch_optional(&mut *tx)
-        .await?;
-        Ok(row.map(|r| RenditionBody {
-            bytes: r.get("bytes"),
-            rendition: row_to_rendition(&r),
-        }))
+        let rendition = match self.head_rendition(tenant, document, format).await? {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        let key = blob_key(tenant, rendition.id, rendition.version);
+        match self.blobs.get(tenant, &key).await? {
+            Some(bytes) => Ok(Some(RenditionBody { rendition, bytes })),
+            None => Err(DocError::Blob(format!(
+                "rendition {} metadata exists but its blob {key} is missing",
+                rendition.id
+            ))),
+        }
     }
 
     /// A rendition's metadata without its bytes, or `None`.
@@ -212,17 +251,40 @@ impl DocStore {
         Ok(rows.iter().map(row_to_rendition).collect())
     }
 
-    /// Delete a document and, by cascade, all its renditions. Returns whether a
-    /// document was deleted (`false` if it did not exist in the tenant).
+    /// Delete a document, its renditions (cascade) and their blobs. Returns whether
+    /// a document was deleted (`false` if it did not exist in the tenant). Blob
+    /// deletion is best-effort; a failure leaves dead bytes, never a dangling row.
     pub async fn delete_document(&self, tenant: Uuid, document: DocumentId) -> Result<bool> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let affected = sqlx::query("delete from documents where id = $1")
-            .bind(document)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        tx.commit().await?;
-        Ok(affected > 0)
+        // Collect the blob keys before the rows go away.
+        let keys: Vec<(Uuid, i64)> = {
+            let mut tx = begin_tenant(&self.pool, tenant).await?;
+            sqlx::query_as("select id, version from renditions where document_id = $1")
+                .bind(document)
+                .fetch_all(&mut *tx)
+                .await?
+        };
+
+        let affected = {
+            let mut tx = begin_tenant(&self.pool, tenant).await?;
+            let n = sqlx::query("delete from documents where id = $1")
+                .bind(document)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            tx.commit().await?;
+            n
+        };
+        if affected == 0 {
+            return Ok(false);
+        }
+
+        for (rid, version) in keys {
+            let _ = self
+                .blobs
+                .delete(tenant, &blob_key(tenant, rid, version))
+                .await;
+        }
+        Ok(true)
     }
 }
 
@@ -235,13 +297,13 @@ mod tests {
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
     // The content plane's whole contract, against a real Postgres: a round-trip, a
-    // lineage chain, optimistic-concurrency conflict, and — the one that matters —
-    // tenant isolation through the real query paths. Ignored by default; it needs a
-    // Postgres reachable at DATABASE_URL, connected as a NOSUPERUSER role (so
-    // `force row level security` actually bites). Run with `cargo test -- --ignored`.
+    // lineage chain, optimistic-concurrency conflict, blob-table RLS, and tenant
+    // isolation through the real query paths. Ignored by default; it needs a
+    // Postgres at DATABASE_URL, connected as a NOSUPERUSER role (so `force row
+    // level security` actually bites). Run with `cargo test -- --ignored`.
     #[tokio::test]
     #[ignore = "needs Postgres at DATABASE_URL, NOSUPERUSER role (proves RLS)"]
-    async fn roundtrip_lineage_conflict_and_tenant_isolation() -> TestResult {
+    async fn roundtrip_lineage_conflict_blobrls_and_tenant_isolation() -> TestResult {
         let url = match std::env::var("DATABASE_URL") {
             Ok(u) => u,
             Err(_) => return Ok(()),
@@ -251,8 +313,8 @@ mod tests {
             .connect(&url)
             .await?;
 
-        // A superuser bypasses RLS, which would make the isolation assertion a false
-        // pass/fail — skip rather than mislead.
+        // A superuser bypasses RLS, which would make the isolation assertions a
+        // false pass/fail — skip rather than mislead.
         let is_superuser: String = sqlx::query_scalar("select current_setting('is_superuser')")
             .fetch_one(&pool)
             .await?;
@@ -263,7 +325,7 @@ mod tests {
 
         sqlx::raw_sql(MIGRATION_SQL).execute(&pool).await?;
 
-        let store = DocStore::new(pool.clone());
+        let store = DocStore::with_pg_blobs(pool.clone());
         let tenant_a = Uuid::new_v4();
         let tenant_b = Uuid::new_v4();
 
@@ -285,7 +347,10 @@ mod tests {
             .read_rendition(tenant_a, doc, "pdf")
             .await?
             .expect("rendition exists");
-        assert_eq!(body.bytes, b"%PDF-1.7 source");
+        assert_eq!(
+            body.bytes, b"%PDF-1.7 source",
+            "bytes round-trip through the blob store"
+        );
         assert_eq!(body.rendition.version, 1);
         assert!(
             body.rendition.provenance.produced_by.is_none(),
@@ -335,7 +400,7 @@ mod tests {
             "conflicted write changed nothing"
         );
 
-        // A correct expected version advances it.
+        // A correct expected version advances it and the new bytes are served.
         let w = store
             .put_rendition(
                 tenant_a,
@@ -347,8 +412,28 @@ mod tests {
             )
             .await?;
         assert_eq!(w, Written::Ok(2));
+        let v2 = store
+            .read_rendition(tenant_a, doc, "pdf")
+            .await?
+            .expect("v2");
+        assert_eq!(
+            v2.bytes, b"%PDF-1.7 v2",
+            "versioned key serves the new body"
+        );
 
-        // Tenant isolation: none of tenant A's content is visible to tenant B.
+        // Blob-table RLS: tenant B cannot read tenant A's blob even by its exact key.
+        let a_key = blob_key(tenant_a, source_id, 2);
+        let blobs = PgBlobStore::new(pool.clone());
+        assert!(
+            blobs.get(tenant_a, &a_key).await?.is_some(),
+            "A can read its own blob"
+        );
+        assert!(
+            blobs.get(tenant_b, &a_key).await?.is_none(),
+            "B cannot read A's blob by key"
+        );
+
+        // Tenant isolation at the metadata plane.
         assert!(
             store.list_documents(tenant_b).await?.is_empty(),
             "B sees no documents of A"
@@ -366,11 +451,15 @@ mod tests {
             "A's document survives B's delete"
         );
 
-        // Cleanup: A can delete its own, cascading renditions.
+        // Cleanup: A deletes its own; renditions cascade and blobs go with them.
         assert!(store.delete_document(tenant_a, doc).await?);
         assert!(
             store.list_renditions(tenant_a, doc).await?.is_empty(),
             "renditions cascaded away"
+        );
+        assert!(
+            blobs.get(tenant_a, &a_key).await?.is_none(),
+            "blob deleted with its document"
         );
         Ok(())
     }
