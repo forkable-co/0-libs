@@ -208,7 +208,9 @@ mod tests {
             );
         }
         assert_eq!(
-            MIGRATION_SQL.matches("current_setting('app.tenant_id', true)").count(),
+            MIGRATION_SQL
+                .matches("current_setting('app.tenant_id', true)")
+                .count(),
             2,
             "each table's policy keys on app.tenant_id"
         );

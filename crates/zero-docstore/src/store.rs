@@ -51,12 +51,13 @@ impl DocStore {
     /// added with [`DocStore::put_rendition`].
     pub async fn create_document(&self, tenant: Uuid, title: &str) -> Result<DocumentId> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let id: Uuid =
-            sqlx::query_scalar("insert into documents (tenant_id, title) values ($1, $2) returning id")
-                .bind(tenant)
-                .bind(title)
-                .fetch_one(&mut *tx)
-                .await?;
+        let id: Uuid = sqlx::query_scalar(
+            "insert into documents (tenant_id, title) values ($1, $2) returning id",
+        )
+        .bind(tenant)
+        .bind(title)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -75,12 +76,13 @@ impl DocStore {
         expected: i64,
     ) -> Result<Written> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let current: Option<i64> =
-            sqlx::query_scalar("select version from renditions where document_id = $1 and format = $2")
-                .bind(document)
-                .bind(format)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let current: Option<i64> = sqlx::query_scalar(
+            "select version from renditions where document_id = $1 and format = $2",
+        )
+        .bind(document)
+        .bind(format)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let byte_len = bytes.len() as i64;
         let written = match current {
@@ -244,12 +246,16 @@ mod tests {
             Ok(u) => u,
             Err(_) => return Ok(()),
         };
-        let pool = PgPoolOptions::new().max_connections(2).connect(&url).await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await?;
 
         // A superuser bypasses RLS, which would make the isolation assertion a false
         // pass/fail — skip rather than mislead.
-        let is_superuser: String =
-            sqlx::query_scalar("select current_setting('is_superuser')").fetch_one(&pool).await?;
+        let is_superuser: String = sqlx::query_scalar("select current_setting('is_superuser')")
+            .fetch_one(&pool)
+            .await?;
         if is_superuser == "on" {
             eprintln!("skipping: RLS test needs a NOSUPERUSER role");
             return Ok(());
@@ -264,14 +270,27 @@ mod tests {
         // Round-trip: a document with a source PDF rendition.
         let doc = store.create_document(tenant_a, "Contract").await?;
         let w = store
-            .put_rendition(tenant_a, doc, "pdf", b"%PDF-1.7 source", &Provenance::source(), 0)
+            .put_rendition(
+                tenant_a,
+                doc,
+                "pdf",
+                b"%PDF-1.7 source",
+                &Provenance::source(),
+                0,
+            )
             .await?;
         assert_eq!(w, Written::Ok(1), "source rendition created at v1");
 
-        let body = store.read_rendition(tenant_a, doc, "pdf").await?.expect("rendition exists");
+        let body = store
+            .read_rendition(tenant_a, doc, "pdf")
+            .await?
+            .expect("rendition exists");
         assert_eq!(body.bytes, b"%PDF-1.7 source");
         assert_eq!(body.rendition.version, 1);
-        assert!(body.rendition.provenance.produced_by.is_none(), "source has no producer");
+        assert!(
+            body.rendition.provenance.produced_by.is_none(),
+            "source has no producer"
+        );
 
         // Lineage: a signed rendition derived from the source by a capability.
         let source_id = body.rendition.id;
@@ -286,34 +305,73 @@ mod tests {
             )
             .await?;
         assert_eq!(w, Written::Ok(1));
-        let signed = store.head_rendition(tenant_a, doc, "pdf/signed").await?.expect("signed exists");
+        let signed = store
+            .head_rendition(tenant_a, doc, "pdf/signed")
+            .await?
+            .expect("signed exists");
         assert_eq!(signed.provenance.produced_by.as_deref(), Some("pdf.sign"));
-        assert_eq!(signed.provenance.derived_from, Some(source_id), "lineage points at the source");
+        assert_eq!(
+            signed.provenance.derived_from,
+            Some(source_id),
+            "lineage points at the source"
+        );
         assert_eq!(store.list_renditions(tenant_a, doc).await?.len(), 2);
 
         // Optimistic concurrency: a stale expected version is a no-op Conflict.
         let conflict = store
             .put_rendition(tenant_a, doc, "pdf", b"stale", &Provenance::source(), 99)
             .await?;
-        assert_eq!(conflict, Written::Conflict, "wrong expected version conflicts");
-        let still = store.read_rendition(tenant_a, doc, "pdf").await?.expect("unchanged");
-        assert_eq!(still.bytes, b"%PDF-1.7 source", "conflicted write changed nothing");
+        assert_eq!(
+            conflict,
+            Written::Conflict,
+            "wrong expected version conflicts"
+        );
+        let still = store
+            .read_rendition(tenant_a, doc, "pdf")
+            .await?
+            .expect("unchanged");
+        assert_eq!(
+            still.bytes, b"%PDF-1.7 source",
+            "conflicted write changed nothing"
+        );
 
         // A correct expected version advances it.
         let w = store
-            .put_rendition(tenant_a, doc, "pdf", b"%PDF-1.7 v2", &Provenance::source(), 1)
+            .put_rendition(
+                tenant_a,
+                doc,
+                "pdf",
+                b"%PDF-1.7 v2",
+                &Provenance::source(),
+                1,
+            )
             .await?;
         assert_eq!(w, Written::Ok(2));
 
         // Tenant isolation: none of tenant A's content is visible to tenant B.
-        assert!(store.list_documents(tenant_b).await?.is_empty(), "B sees no documents of A");
-        assert!(store.read_rendition(tenant_b, doc, "pdf").await?.is_none(), "B cannot read A's rendition");
-        assert!(!store.delete_document(tenant_b, doc).await?, "B cannot delete A's document");
-        assert!(store.read_rendition(tenant_a, doc, "pdf").await?.is_some(), "A's document survives B's delete");
+        assert!(
+            store.list_documents(tenant_b).await?.is_empty(),
+            "B sees no documents of A"
+        );
+        assert!(
+            store.read_rendition(tenant_b, doc, "pdf").await?.is_none(),
+            "B cannot read A's rendition"
+        );
+        assert!(
+            !store.delete_document(tenant_b, doc).await?,
+            "B cannot delete A's document"
+        );
+        assert!(
+            store.read_rendition(tenant_a, doc, "pdf").await?.is_some(),
+            "A's document survives B's delete"
+        );
 
         // Cleanup: A can delete its own, cascading renditions.
         assert!(store.delete_document(tenant_a, doc).await?);
-        assert!(store.list_renditions(tenant_a, doc).await?.is_empty(), "renditions cascaded away");
+        assert!(
+            store.list_renditions(tenant_a, doc).await?.is_empty(),
+            "renditions cascaded away"
+        );
         Ok(())
     }
 }
