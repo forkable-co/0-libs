@@ -62,6 +62,8 @@ use uuid::Uuid;
 pub type DocumentId = Uuid;
 /// A single rendition's id.
 pub type RenditionId = Uuid;
+/// A folder's id.
+pub type FolderId = Uuid;
 
 /// Where a rendition came from — its lineage.
 ///
@@ -98,6 +100,23 @@ pub struct Document {
     pub id: DocumentId,
     pub title: String,
     /// `created_at` rendered as `YYYY-MM-DD HH:MM:SS` (UTC), as apps surface it.
+    pub created_at: String,
+}
+
+/// A folder in the document tree. Folders nest via [`Folder::parent`] (`None` at
+/// the root) and hold documents; a document's placement is its `folder_id`
+/// (`None` at the root). Folders are an organising layer for an app like a file
+/// browser — authorization still attaches to the `folder`/`document` objects in
+/// the app's `zero-authz` schema, with documents inheriting from their folder.
+#[derive(Debug, Clone)]
+pub struct Folder {
+    pub id: FolderId,
+    /// The parent folder, or `None` at the root.
+    pub parent: Option<FolderId>,
+    pub name: String,
+    /// App-specific metadata as JSON (`{}` when none).
+    pub meta: serde_json::Value,
+    /// `created_at` rendered as `YYYY-MM-DD HH:MM:SS` (UTC).
     pub created_at: String,
 }
 
@@ -182,12 +201,33 @@ pub type Result<T> = std::result::Result<T, DocError>;
 /// predicate to inserted/updated rows, so a row whose `tenant_id` does not match
 /// `app.tenant_id` can be neither read nor written.
 pub const MIGRATION_SQL: &str = "\
+create table if not exists folders (
+    id          uuid primary key default gen_random_uuid(),
+    tenant_id   uuid not null,
+    parent_id   uuid references folders(id) on delete set null,
+    name        text not null,
+    meta        jsonb not null default '{}',
+    created_at  timestamptz not null default now()
+);
+alter table folders enable row level security;
+alter table folders force row level security;
+do $$ begin
+    if not exists (select 1 from pg_policies where tablename = 'folders' and policyname = 'folders_tenant') then
+        create policy folders_tenant on folders
+            using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+    end if;
+end $$;
+create index if not exists folders_parent on folders (parent_id);
+
 create table if not exists documents (
     id          uuid primary key default gen_random_uuid(),
     tenant_id   uuid not null,
     title       text not null,
+    folder_id   uuid references folders(id) on delete set null,
     created_at  timestamptz not null default now()
 );
+-- Additive upgrade for a documents table created before folders existed.
+alter table documents add column if not exists folder_id uuid references folders(id) on delete set null;
 alter table documents enable row level security;
 alter table documents force row level security;
 do $$ begin
@@ -196,6 +236,7 @@ do $$ begin
             using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
     end if;
 end $$;
+create index if not exists documents_folder on documents (folder_id);
 
 create table if not exists renditions (
     id            uuid primary key default gen_random_uuid(),
@@ -252,11 +293,11 @@ mod tests {
         assert_eq!(der.derived_from, Some(parent));
     }
 
-    // The migration keeps tenant isolation structural: both content tables force
-    // RLS and key their policy on `app.tenant_id`.
+    // The migration keeps tenant isolation structural: every content table forces
+    // RLS and keys its policy on `app.tenant_id`.
     #[test]
     fn migration_forces_rls_on_every_table() {
-        for table in ["documents", "renditions", "blobs"] {
+        for table in ["folders", "documents", "renditions", "blobs"] {
             assert!(
                 MIGRATION_SQL.contains(&format!("alter table {table} force row level security")),
                 "{table} must force RLS"
@@ -266,7 +307,7 @@ mod tests {
             MIGRATION_SQL
                 .matches("current_setting('app.tenant_id', true)")
                 .count(),
-            3,
+            4,
             "each table's policy keys on app.tenant_id"
         );
     }

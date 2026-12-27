@@ -22,8 +22,8 @@ use zero_tenant::begin_tenant;
 
 use crate::blob::{BlobStore, PgBlobStore, blob_key};
 use crate::{
-    DocError, Document, DocumentId, Provenance, Rendition, RenditionBody, RenditionId,
-    RenditionWrite, Result, Written,
+    DocError, Document, DocumentId, Folder, FolderId, Provenance, Rendition, RenditionBody,
+    RenditionId, RenditionWrite, Result, Written,
 };
 
 /// A store for documents and their renditions: metadata in Postgres (RLS), bytes
@@ -425,6 +425,169 @@ impl DocStore {
         }
         Ok(true)
     }
+
+    // ---- Folders -----------------------------------------------------------
+    //
+    // An organising tree over documents. A document's placement is its
+    // `folder_id` (`None` = root). Deleting a folder reparents its children and
+    // documents to the root (`on delete set null`) rather than destroying them,
+    // so no bytes are orphaned; an app that wants a recursive delete removes the
+    // documents (via `delete_document`, which clears blobs) first. Authorization
+    // still lives above the store, on the `folder`/`document` objects.
+
+    /// Create a folder under `parent` (`None` = root); returns its id.
+    pub async fn create_folder(
+        &self,
+        tenant: Uuid,
+        parent: Option<FolderId>,
+        name: &str,
+    ) -> Result<FolderId> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let id = self.create_folder_in(&mut tx, tenant, parent, name).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Create a folder **within the caller's transaction** (no commit), so an app
+    /// can compose it with its own writes (e.g. an authz owner-grant) atomically.
+    pub async fn create_folder_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant: Uuid,
+        parent: Option<FolderId>,
+        name: &str,
+    ) -> Result<FolderId> {
+        let id: Uuid = sqlx::query_scalar(
+            "insert into folders (tenant_id, parent_id, name) values ($1, $2, $3) returning id",
+        )
+        .bind(tenant)
+        .bind(parent)
+        .bind(name)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(id)
+    }
+
+    /// One folder by id, or `None` if it does not exist in the caller's tenant.
+    pub async fn folder(&self, tenant: Uuid, id: FolderId) -> Result<Option<Folder>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(
+            "select id, parent_id, name, meta, \
+             to_char(created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as created_at \
+             from folders where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(row.map(|r| row_to_folder(&r)))
+    }
+
+    /// The folders directly under `parent` (`None` = the root), by name.
+    pub async fn list_folders(
+        &self,
+        tenant: Uuid,
+        parent: Option<FolderId>,
+    ) -> Result<Vec<Folder>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // `is not distinct from` matches NULL to NULL, so one query serves both the
+        // root (parent = None → NULL) and a named parent.
+        let rows = sqlx::query(
+            "select id, parent_id, name, meta, \
+             to_char(created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as created_at \
+             from folders where parent_id is not distinct from $1 order by name",
+        )
+        .bind(parent)
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok(rows.iter().map(row_to_folder).collect())
+    }
+
+    /// Rename a folder. Returns whether a folder was renamed.
+    pub async fn rename_folder(&self, tenant: Uuid, id: FolderId, name: &str) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let affected = sqlx::query("update folders set name = $1 where id = $2")
+            .bind(name)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(affected > 0)
+    }
+
+    /// Delete a folder. Its subfolders and documents reparent to the root (`on
+    /// delete set null`) — nothing is destroyed. Returns whether a folder was
+    /// deleted.
+    pub async fn delete_folder(&self, tenant: Uuid, id: FolderId) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let affected = sqlx::query("delete from folders where id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(affected > 0)
+    }
+
+    /// Move a document into `folder` (`None` = the root). Returns whether the
+    /// document was moved. A non-null target must be a folder in the caller's
+    /// tenant (checked under RLS), so a document can never point at another
+    /// tenant's folder.
+    pub async fn set_document_folder(
+        &self,
+        tenant: Uuid,
+        document: DocumentId,
+        folder: Option<FolderId>,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let affected = sqlx::query(
+            "update documents set folder_id = $1 where id = $2 \
+             and ($1 is null or exists (select 1 from folders where id = $1))",
+        )
+        .bind(folder)
+        .bind(document)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(affected > 0)
+    }
+
+    /// The documents directly in `folder` (`None` = the root), newest first.
+    /// Per-document authorization filtering is the caller's job.
+    pub async fn list_documents_in_folder(
+        &self,
+        tenant: Uuid,
+        folder: Option<FolderId>,
+    ) -> Result<Vec<Document>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(
+            "select id, title, \
+             to_char(created_at at time zone 'UTC', 'YYYY-MM-DD HH24:MI:SS') as created_at \
+             from documents where folder_id is not distinct from $1 order by created_at desc",
+        )
+        .bind(folder)
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Document {
+                id: r.get("id"),
+                title: r.get("title"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+}
+
+fn row_to_folder(r: &sqlx::postgres::PgRow) -> Folder {
+    Folder {
+        id: r.get("id"),
+        parent: r.get("parent_id"),
+        name: r.get("name"),
+        meta: r.get("meta"),
+        created_at: r.get("created_at"),
+    }
 }
 
 #[cfg(test)]
@@ -714,6 +877,86 @@ mod tests {
             .expect("committed rendition is present");
         assert_eq!(body.bytes, b"%PDF final");
         assert_eq!(body.rendition.meta["page_count"], 1);
+        Ok(())
+    }
+
+    // Folder tree + document placement: nesting, listing by parent/root, moving a
+    // document between folder and root, and that deleting a folder reparents its
+    // contents to the root rather than destroying them.
+    #[tokio::test]
+    #[ignore = "needs Postgres at DATABASE_URL, NOSUPERUSER role; run with --test-threads=1 (shared DB)"]
+    async fn folders_crud_and_document_placement() -> TestResult {
+        let pool = match test_pool().await? {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        let store = DocStore::with_pg_blobs(pool.clone());
+        let tenant = Uuid::new_v4();
+
+        // A nested tree: Clients / Acme.
+        let clients = store.create_folder(tenant, None, "Clients").await?;
+        let acme = store.create_folder(tenant, Some(clients), "Acme").await?;
+        assert_eq!(
+            store.folder(tenant, acme).await?.expect("acme").parent,
+            Some(clients),
+            "child remembers its parent"
+        );
+
+        // Listing is by parent: root shows Clients; under Clients shows Acme.
+        let root = store.list_folders(tenant, None).await?;
+        assert!(root.iter().any(|f| f.id == clients && f.name == "Clients"));
+        assert!(
+            !root.iter().any(|f| f.id == acme),
+            "Acme is not at the root"
+        );
+        let under_clients = store.list_folders(tenant, Some(clients)).await?;
+        assert_eq!(under_clients.len(), 1);
+        assert_eq!(under_clients[0].id, acme);
+
+        // A document placed into Acme lists under Acme, not at the root.
+        let doc = store.create_document(tenant, "Contract").await?;
+        assert!(store.set_document_folder(tenant, doc, Some(acme)).await?);
+        let in_acme = store.list_documents_in_folder(tenant, Some(acme)).await?;
+        assert_eq!(in_acme.len(), 1);
+        assert_eq!(in_acme[0].id, doc);
+        assert!(
+            store
+                .list_documents_in_folder(tenant, None)
+                .await?
+                .is_empty(),
+            "the document is in Acme, not the root"
+        );
+
+        // A foreign folder id cannot be set as a document's folder (RLS-checked).
+        assert!(
+            !store
+                .set_document_folder(tenant, doc, Some(Uuid::new_v4()))
+                .await?,
+            "an unknown/foreign folder is rejected"
+        );
+        // ...and the document stayed in Acme.
+        assert_eq!(
+            store
+                .list_documents_in_folder(tenant, Some(acme))
+                .await?
+                .len(),
+            1
+        );
+
+        // Rename works.
+        assert!(store.rename_folder(tenant, acme, "Acme Ltd").await?);
+        assert_eq!(
+            store.folder(tenant, acme).await?.expect("acme").name,
+            "Acme Ltd"
+        );
+
+        // Deleting Acme reparents its document to the root and its subfolder link
+        // clears — nothing is destroyed.
+        assert!(store.delete_folder(tenant, acme).await?);
+        assert!(store.folder(tenant, acme).await?.is_none(), "folder gone");
+        let root_docs = store.list_documents_in_folder(tenant, None).await?;
+        assert_eq!(root_docs.len(), 1, "the document survived, now at the root");
+        assert_eq!(root_docs[0].id, doc);
         Ok(())
     }
 }
