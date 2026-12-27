@@ -16,14 +16,14 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 use zero_tenant::begin_tenant;
 
 use crate::blob::{BlobStore, PgBlobStore, blob_key};
 use crate::{
-    DocError, Document, DocumentId, Provenance, Rendition, RenditionBody, RenditionWrite, Result,
-    Written,
+    DocError, Document, DocumentId, Provenance, Rendition, RenditionBody, RenditionId,
+    RenditionWrite, Result, Written,
 };
 
 /// A store for documents and their renditions: metadata in Postgres (RLS), bytes
@@ -77,6 +77,69 @@ impl DocStore {
         .await?;
         tx.commit().await?;
         Ok(id)
+    }
+
+    /// Insert a document **within the caller's transaction** (no commit) and return
+    /// its id, so an app can compose document creation with its own writes — e.g. an
+    /// authz owner-grant — in one atomic unit. The caller opened the transaction
+    /// (tenant-scoped via [`zero_tenant::begin_tenant`], same `tenant`) and commits
+    /// it. Pair with [`DocStore::insert_rendition_in`].
+    pub async fn create_document_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant: Uuid,
+        title: &str,
+    ) -> Result<DocumentId> {
+        let id: Uuid = sqlx::query_scalar(
+            "insert into documents (tenant_id, title) values ($1, $2) returning id",
+        )
+        .bind(tenant)
+        .bind(title)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(id)
+    }
+
+    /// Insert a new (version 1) rendition **within the caller's transaction**,
+    /// writing its bytes to the blob store first (blob-first: a rollback orphans
+    /// only bytes, never leaves dangling metadata). Returns the rendition id. For
+    /// composing a document's initial rendition into an atomic create alongside
+    /// [`DocStore::create_document_in`] and the caller's own writes; later edits use
+    /// [`DocStore::put_rendition`]. The `(document, format)` pair must not already
+    /// exist (it is a fresh document's first rendition).
+    pub async fn insert_rendition_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant: Uuid,
+        document: DocumentId,
+        write: RenditionWrite<'_>,
+    ) -> Result<RenditionId> {
+        let RenditionWrite {
+            format,
+            bytes,
+            provenance,
+            meta,
+        } = write;
+        let rid = Uuid::new_v4();
+        self.blobs
+            .put(tenant, &blob_key(tenant, rid, 1), bytes)
+            .await?;
+        sqlx::query(
+            "insert into renditions \
+             (id, tenant_id, document_id, format, byte_len, version, produced_by, derived_from, meta) \
+             values ($1, $2, $3, $4, $5, 1, $6, $7, $8)",
+        )
+        .bind(rid)
+        .bind(tenant)
+        .bind(document)
+        .bind(format)
+        .bind(bytes.len() as i64)
+        .bind(&provenance.produced_by)
+        .bind(provenance.derived_from)
+        .bind(meta)
+        .execute(&mut **tx)
+        .await?;
+        Ok(rid)
     }
 
     /// Persist a [`RenditionWrite`] for the `(document, format)` rendition under
@@ -378,28 +441,12 @@ mod tests {
     // Postgres at DATABASE_URL, connected as a NOSUPERUSER role (so `force row
     // level security` actually bites). Run with `cargo test -- --ignored`.
     #[tokio::test]
-    #[ignore = "needs Postgres at DATABASE_URL, NOSUPERUSER role (proves RLS)"]
+    #[ignore = "needs Postgres at DATABASE_URL, NOSUPERUSER role; run with --test-threads=1 (shared DB)"]
     async fn roundtrip_lineage_conflict_blobrls_and_tenant_isolation() -> TestResult {
-        let url = match std::env::var("DATABASE_URL") {
-            Ok(u) => u,
-            Err(_) => return Ok(()),
+        let pool = match test_pool().await? {
+            Some(p) => p,
+            None => return Ok(()),
         };
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
-            .await?;
-
-        // A superuser bypasses RLS, which would make the isolation assertions a
-        // false pass/fail — skip rather than mislead.
-        let is_superuser: String = sqlx::query_scalar("select current_setting('is_superuser')")
-            .fetch_one(&pool)
-            .await?;
-        if is_superuser == "on" {
-            eprintln!("skipping: RLS test needs a NOSUPERUSER role");
-            return Ok(());
-        }
-
-        sqlx::raw_sql(MIGRATION_SQL).execute(&pool).await?;
 
         let store = DocStore::with_pg_blobs(pool.clone());
         let tenant_a = Uuid::new_v4();
@@ -578,6 +625,95 @@ mod tests {
             blobs.get(tenant_a, &a_key).await?.is_none(),
             "blob deleted with its document"
         );
+        Ok(())
+    }
+
+    // Connect, skip if superuser (RLS would not bite), run the migration. `None`
+    // means the test should no-op (no DATABASE_URL, or a superuser role).
+    async fn test_pool() -> std::result::Result<Option<PgPool>, Box<dyn std::error::Error>> {
+        let url = match std::env::var("DATABASE_URL") {
+            Ok(u) => u,
+            Err(_) => return Ok(None),
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await?;
+        let is_superuser: String = sqlx::query_scalar("select current_setting('is_superuser')")
+            .fetch_one(&pool)
+            .await?;
+        if is_superuser == "on" {
+            eprintln!("skipping: RLS test needs a NOSUPERUSER role");
+            return Ok(None);
+        }
+        sqlx::raw_sql(MIGRATION_SQL).execute(&pool).await?;
+        Ok(Some(pool))
+    }
+
+    // create_document_in + insert_rendition_in compose inside one caller
+    // transaction: a rollback persists nothing (so an app can keep a document and
+    // its own writes — e.g. an authz owner-grant — atomic), and a commit persists
+    // both the document and its initial rendition.
+    #[tokio::test]
+    #[ignore = "needs Postgres at DATABASE_URL, NOSUPERUSER role; run with --test-threads=1 (shared DB)"]
+    async fn compose_create_in_one_transaction() -> TestResult {
+        let pool = match test_pool().await? {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        let store = DocStore::with_pg_blobs(pool.clone());
+        let tenant = Uuid::new_v4();
+
+        // Rollback: compose a document + rendition, then drop the tx uncommitted.
+        {
+            let mut tx = begin_tenant(&pool, tenant).await?;
+            let id = store.create_document_in(&mut tx, tenant, "Draft").await?;
+            store
+                .insert_rendition_in(
+                    &mut tx,
+                    tenant,
+                    id,
+                    RenditionWrite {
+                        format: "pdf",
+                        bytes: b"%PDF draft",
+                        provenance: &Provenance::source(),
+                        meta: &serde_json::json!({}),
+                    },
+                )
+                .await?;
+            // tx dropped here without commit -> rollback.
+        }
+        assert!(
+            store.list_documents(tenant).await?.is_empty(),
+            "a rolled-back compose persists no document"
+        );
+
+        // Commit: both the document and its initial rendition land atomically.
+        let id = {
+            let mut tx = begin_tenant(&pool, tenant).await?;
+            let id = store.create_document_in(&mut tx, tenant, "Final").await?;
+            store
+                .insert_rendition_in(
+                    &mut tx,
+                    tenant,
+                    id,
+                    RenditionWrite {
+                        format: "pdf",
+                        bytes: b"%PDF final",
+                        provenance: &Provenance::source(),
+                        meta: &serde_json::json!({ "page_count": 1 }),
+                    },
+                )
+                .await?;
+            tx.commit().await?;
+            id
+        };
+        let body = store
+            .read_rendition(tenant, id, "pdf")
+            .await?
+            .expect("committed rendition is present");
+        assert_eq!(body.bytes, b"%PDF final");
+        assert_eq!(body.rendition.meta["page_count"], 1);
         Ok(())
     }
 }
