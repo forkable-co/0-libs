@@ -44,15 +44,16 @@
 //! transactional with Postgres (e.g. S3), at the cost of superseded blobs that a
 //! best-effort delete clears (orphan sweeping is future work).
 //!
-//! [`PgBlobStore`] is the turnkey default (bytes in an RLS `blobs` table, so the
-//! core crate needs no object-store dependency and tenant data stays under RLS
-//! per `security.md`). An Apache OpenDAL-backed [`BlobStore`] (S3 / WebDAV / fs)
-//! is the immediate follow-up slice — a second implementation of this same seam.
+//! Two [`BlobStore`] implementations ship: [`PgBlobStore`] (turnkey — bytes in an
+//! RLS `blobs` table, so a Postgres-only deployment needs no object store and
+//! tenant data stays under RLS per `security.md`) and [`OpenDalBlobStore`] (an
+//! Apache OpenDAL `Operator` — S3 / WebDAV / filesystem / Azure Blob / GCS …).
+//! An app picks a backend without the content plane changing.
 
 mod blob;
 mod store;
 
-pub use blob::{BlobStore, PgBlobStore};
+pub use blob::{BlobStore, OpenDalBlobStore, PgBlobStore};
 pub use store::DocStore;
 
 use uuid::Uuid;

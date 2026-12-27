@@ -20,6 +20,11 @@ sha2 = "0.10"
 tower-sessions = "0.13"
 tokio = { version = "1", features = ["rt"] }
 async-trait = "0.1"
+# OpenDAL backs the content plane's byte seam. No `services-*` here — the core
+# crate stays backend-agnostic; a consuming app enables the one service it
+# deploys (services-s3, services-webdav, services-fs, …). The in-memory service
+# is always available, so this crate can build and test without any of them.
+opendal = { version = "0.60", default-features = false, features = ["executors-tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde_json = "1"
 thiserror = "2"
